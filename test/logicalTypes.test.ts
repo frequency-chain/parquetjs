@@ -1,10 +1,12 @@
 import { assert, expect } from 'chai';
+import fs from 'fs';
 import { ParquetSchema, ParquetWriter, ParquetReader, ParquetFieldBuilder } from '../parquet';
 import {
   ConvertedType,
   DateType,
   DecimalType,
   EnumType,
+  FileMetaData,
   Float16Type,
   IntType,
   JsonType,
@@ -23,6 +25,7 @@ import {
   UUIDType,
 } from '../gen-nodejs/parquet_types';
 import { FieldDefinition, ParquetRecord } from '../lib/declare';
+import * as parquet_util from '../lib/util';
 
 const MILLIS = new TimeUnit({ MILLIS: new MilliSeconds() });
 const MICROS = new TimeUnit({ MICROS: new MicroSeconds() });
@@ -326,6 +329,16 @@ describe('Logical type values', function () {
     const [u32, u64] = first.statistics;
     expect([u32.min_value, u32.max_value]).to.deep.equal([1, -1]);
     expect([u64.min_value, u64.max_value]).to.deep.equal([1n, -1n]);
+
+    // the deprecated min/max use signed order, so unsigned columns leave them out
+    const buffer = fs.readFileSync('logical-type-unsigned-1.parquet');
+    const metadata = new FileMetaData();
+    parquet_util.decodeThrift(metadata, buffer, buffer.length - 8 - buffer.readUInt32LE(buffer.length - 8));
+    for (const column of metadata.row_groups[0].columns) {
+      expect(column.meta_data!.statistics!.min_value, 'min_value').to.not.equal(null);
+      expect(column.meta_data!.statistics!.min, 'min').to.equal(null);
+      expect(column.meta_data!.statistics!.max, 'max').to.equal(null);
+    }
 
     // the signed values read back are accepted and write the same bits again
     const second = await readBack(first.rows, 'logical-type-unsigned-2.parquet');

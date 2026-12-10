@@ -70,6 +70,12 @@ export function getParquetTypeDataObject(
   }
 }
 
+/** Whether a field holds unsigned integers, which are ordered as unsigned rather than signed */
+export function isUnsignedInteger(field: ParquetField | Options): boolean {
+  if (field.originalType) return field.originalType.startsWith('UINT_');
+  return field.logicalType?.INTEGER?.isSigned === false;
+}
+
 /** Bit width of an unsigned 32/64-bit INTEGER logical type, whose upper half doesn't fit the signed primitive type */
 function unsignedBitWidth(field: ParquetField | Options): 32 | 64 | undefined {
   const integer = field.logicalType?.INTEGER;

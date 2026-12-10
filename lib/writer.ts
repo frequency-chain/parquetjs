@@ -411,8 +411,11 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   statistics.max_value =
     statistics.max_value === undefined ? null : encodeStatisticsValue(statistics.max_value, column);
 
-  statistics.max = statistics.max_value;
-  statistics.min = statistics.min_value;
+  // The deprecated min/max use signed order, so leave them out for unsigned integers, whose min/max are unsigned
+  if (!parquet_types.isUnsignedInteger(column)) {
+    statistics.max = statistics.max_value;
+    statistics.min = statistics.min_value;
+  }
 
   return new parquet_thrift.Statistics(statistics);
 }
