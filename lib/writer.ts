@@ -828,16 +828,22 @@ function encodeFooter(
       schemaElem.type = parquet_thrift.Type[field.primitiveType!];
     }
 
+    if (field.logicalType) {
+      // Copy into thrift structs, so logical types given as plain objects serialize too
+      schemaElem.logicalType = new parquet_thrift.LogicalType(field.logicalType);
+    }
+
+    // Only the field type sets the converted type. ParquetReader picks its type from the converted type alone,
+    // so deriving one from the logical type would make it convert values the writer stored as they were given.
+    // Readers that know logical types derive the converted type themselves.
     if (field.originalType) {
       schemaElem.converted_type = parquet_thrift.ConvertedType[field.originalType];
     }
 
     // Support Decimal
-    switch (schemaElem.converted_type) {
-      case ConvertedType.DECIMAL:
-        schemaElem.precision = field.precision;
-        schemaElem.scale = field.scale || 0;
-        break;
+    if (schemaElem.converted_type === ConvertedType.DECIMAL || schemaElem.logicalType?.DECIMAL) {
+      schemaElem.precision = field.precision;
+      schemaElem.scale = field.scale || 0;
     }
 
     schemaElem.type_length = field.typeLength;

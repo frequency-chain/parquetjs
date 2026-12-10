@@ -147,6 +147,7 @@ function shredRecordInternal(
       if (field.isNested && isDefined(field.fields)) {
         shredRecordInternal(field.fields, values[i] as Record<string, unknown>, data, rlvl_i, field.dLevelMax);
       } else {
+        parquet_types.checkLogicalTypeValue(field, values[i]);
         data[path].distinct_values!.add(values[i]);
         data[path].values!.push(parquet_types.toPrimitive(fieldType as string, values[i], field));
         data[path].rlevels!.push(rlvl_i);

@@ -1,7 +1,8 @@
 import * as parquet_codec from './codec';
 import * as parquet_compression from './compression';
 import * as parquet_types from './types';
-import { SchemaDefinition, ParquetField, RepetitionType, FieldDefinition } from './declare';
+import { SchemaDefinition, ParquetField, RepetitionType, FieldDefinition, PrimitiveType } from './declare';
+import { LogicalType } from '../gen-nodejs/parquet_types';
 import { JSONSchema4 } from 'json-schema';
 import { fromJsonSchema } from './jsonSchema';
 
@@ -113,6 +114,8 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       }
     }
 
+    const nameWithPath = path.concat(`${name}` || 'missing name').join('.');
+
     /* nested field */
 
     if (opts.fields) {
@@ -131,12 +134,25 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
 
       if (opts.type == 'LIST' || opts.type == 'MAP') fieldList[name].originalType = opts.type;
 
+      if (opts.logicalType) {
+        fieldErrors = fieldErrors.concat(
+          errorsForLogicalType(opts.logicalType, fieldList[name], opts.type, nameWithPath)
+        );
+      }
+
       continue;
     }
 
-    let nameWithPath = `${name}` || 'missing name';
-    if (path && path.length > 0) {
-      nameWithPath = `${path}.${nameWithPath}`;
+    // A DECIMAL logical type gives the precision and scale the field leaves out
+    if (opts.logicalType?.DECIMAL) {
+      opts.precision ??= opts.logicalType.DECIMAL.precision;
+      opts.scale ??= opts.logicalType.DECIMAL.scale;
+    }
+
+    // A TIME logical type picks the primitive type from its unit, so the unit is checked first
+    if (opts.logicalType?.TIME && unitCount(opts.logicalType.TIME.unit) !== 1) {
+      fieldErrors.push(`invalid logical type TIME for Column: ${nameWithPath}, ${UNIT_ERROR}`);
+      continue;
     }
 
     const typeDef = opts.type ? parquet_types.getParquetTypeDataObject(opts.type, opts) : undefined;
@@ -162,24 +178,35 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       fieldErrors.push(`Unsupported compression method: ${opts.compression}, for Column: ${nameWithPath}`);
     }
 
-    if (typeDef.originalType === 'DECIMAL') {
+    if (opts.type === 'FIXED_LEN_BYTE_ARRAY' && !opts.typeLength) {
+      fieldErrors.push(`invalid schema for type: ${opts.type}, for Column: ${nameWithPath}, typeLength is required`);
+    }
+
+    // A TIME logical type picks the primitive type itself, so the declared type has to agree with it.
+    // This used to override the declared type silently (INT64 + TIME(MILLIS) was written as INT32).
+    if (opts.logicalType?.TIME && opts.type !== typeDef.primitiveType && opts.type !== typeDef.originalType) {
+      fieldErrors.push(`invalid logical type TIME for Column: ${nameWithPath}, does not match type ${opts.type}`);
+    }
+
+    if (typeDef.originalType === 'DECIMAL' || opts.logicalType?.DECIMAL) {
       // Default scale to 0 per https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
       if (typeof opts.scale === 'undefined') opts.scale = 0;
-      fieldErrors = fieldErrors.concat(
-        errorsForDecimalOpts(typeDef.originalType, typeDef.primitiveType, opts, nameWithPath)
-      );
+      fieldErrors = fieldErrors.concat(errorsForDecimalOpts('DECIMAL', typeDef.primitiveType, opts, nameWithPath));
     }
 
     /* add to schema */
     fieldList[name] = {
       name: name,
       primitiveType: typeDef.primitiveType,
-      originalType: typeDef.originalType,
+      // A plain ENUM field keeps the UTF8 converted type it has always had; with the ENUM logical type the two
+      // must agree, so it gets the ENUM converted type
+      originalType: opts.type === 'ENUM' && opts.logicalType?.ENUM ? 'ENUM' : typeDef.originalType,
       logicalType: opts.logicalType,
       path: path.concat([name]),
       repetitionType: repetitionType,
       encoding: opts.encoding,
-      statistics: opts.statistics,
+      // Min and max would be compared as bytes, but readers order FLOAT16 numerically
+      statistics: opts.logicalType?.FLOAT16 ? false : opts.statistics,
       compression: opts.compression,
       precision: opts.precision,
       scale: opts.scale,
@@ -187,6 +214,12 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       rLevelMax: rLevelMax,
       dLevelMax: dLevelMax,
     };
+
+    if (opts.logicalType) {
+      fieldErrors = fieldErrors.concat(
+        errorsForLogicalType(opts.logicalType, fieldList[name], opts.type, nameWithPath)
+      );
+    }
   }
 
   if (fieldErrors.length > 0) {
@@ -245,4 +278,134 @@ function errorsForDecimalOpts(
     );
   }
   return fieldErrors;
+}
+
+const ALL_PRIMITIVE_TYPES: PrimitiveType[] = [
+  'BOOLEAN',
+  'INT32',
+  'INT64',
+  'INT96',
+  'FLOAT',
+  'DOUBLE',
+  'BYTE_ARRAY',
+  'FIXED_LEN_BYTE_ARRAY',
+];
+
+/**
+ * Primitive types each logical type can annotate, following parquet-rs (schema/types.rs).
+ * See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
+ */
+const PRIMITIVE_TYPES_BY_LOGICAL_TYPE: Record<string, (logicalType: LogicalType) => PrimitiveType[]> = {
+  STRING: () => ['BYTE_ARRAY'],
+  ENUM: () => ['BYTE_ARRAY'],
+  JSON: () => ['BYTE_ARRAY'],
+  BSON: () => ['BYTE_ARRAY'],
+  GEOMETRY: () => ['BYTE_ARRAY'],
+  GEOGRAPHY: () => ['BYTE_ARRAY'],
+  UUID: () => ['FIXED_LEN_BYTE_ARRAY'],
+  FLOAT16: () => ['FIXED_LEN_BYTE_ARRAY'],
+  DATE: () => ['INT32'],
+  TIME: (logicalType) => (logicalType.TIME?.unit.MILLIS ? ['INT32'] : ['INT64']),
+  TIMESTAMP: () => ['INT64'],
+  INTEGER: (logicalType) => (logicalType.INTEGER?.bitWidth === 64 ? ['INT64'] : ['INT32']),
+  DECIMAL: () => ['INT32', 'INT64', 'FIXED_LEN_BYTE_ARRAY', 'BYTE_ARRAY'],
+  UNKNOWN: () => ALL_PRIMITIVE_TYPES,
+};
+
+/** Logical types that annotate a group rather than a primitive field */
+const GROUP_LOGICAL_TYPES = ['LIST', 'MAP', 'VARIANT'];
+
+/** Logical types that need a FIXED_LEN_BYTE_ARRAY of a given length */
+const TYPE_LENGTH_BY_LOGICAL_TYPE: Record<string, number> = { UUID: 16, FLOAT16: 2 };
+
+const UNIT_ERROR = 'unit must be exactly one of MILLIS, MICROS or NANOS';
+
+/** Units set on a TIME or TIMESTAMP logical type. The unit is a Thrift union, so exactly one is valid. */
+function unitCount(unit: { MILLIS?: unknown; MICROS?: unknown; NANOS?: unknown } | null | undefined): number {
+  return unit ? (['MILLIS', 'MICROS', 'NANOS'] as const).filter((key) => unit[key] != null).length : 0;
+}
+
+function errorsForLogicalType(
+  logicalType: LogicalType,
+  field: ParquetField,
+  declaredType: string | undefined,
+  columnName: string
+): string[] {
+  let normalized: LogicalType;
+  try {
+    normalized = new LogicalType(logicalType);
+  } catch (e) {
+    return [`invalid logical type for Column: ${columnName}, ${(e as Error).message}`];
+  }
+  const names = Object.entries(normalized)
+    .filter(([, value]) => value !== null)
+    .map(([key]) => key);
+  if (names.length !== 1) {
+    return [`invalid logical type for Column: ${columnName}, exactly one logical type must be set`];
+  }
+
+  const name = names[0];
+  const prefix = `invalid logical type ${name} for Column: ${columnName}`;
+  const errors: string[] = [];
+
+  // Readers reject a converted type that differs from the one the logical type implies
+  if (field.originalType && field.originalType !== parquet_types.originalTypeFromLogicalType(normalized)) {
+    const writtenAs = declaredType === field.originalType ? '' : ` (written with converted type ${field.originalType})`;
+    errors.push(`${prefix}, does not match type ${declaredType}${writtenAs}`);
+  }
+
+  if (field.isNested) {
+    if (!GROUP_LOGICAL_TYPES.includes(name)) {
+      errors.push(`${prefix}, can not annotate a group`);
+    }
+    return errors;
+  }
+
+  const primitiveTypes = PRIMITIVE_TYPES_BY_LOGICAL_TYPE[name]?.(normalized) ?? [];
+  if (!field.primitiveType || !primitiveTypes.includes(field.primitiveType)) {
+    errors.push(`${prefix}, can not annotate primitive type ${field.primitiveType}`);
+  }
+
+  const typeLength = TYPE_LENGTH_BY_LOGICAL_TYPE[name];
+  // A missing typeLength is already reported for the field
+  if (typeLength && field.typeLength && field.typeLength !== typeLength) {
+    errors.push(`${prefix}, requires typeLength ${typeLength}`);
+  }
+
+  const timeOrTimestamp = normalized.TIME ?? normalized.TIMESTAMP;
+  if (timeOrTimestamp && unitCount(timeOrTimestamp.unit) !== 1) {
+    errors.push(`${prefix}, ${UNIT_ERROR}`);
+  }
+
+  if (normalized.INTEGER && ![8, 16, 32, 64].includes(normalized.INTEGER.bitWidth)) {
+    errors.push(`${prefix}, bitWidth must be 8, 16, 32 or 64`);
+  }
+
+  const decimal = normalized.DECIMAL;
+  if (decimal && (decimal.precision !== field.precision || decimal.scale !== field.scale)) {
+    errors.push(
+      `${prefix}, precision ${decimal.precision} and scale ${decimal.scale} must match the field's precision ${field.precision} and scale ${field.scale}`
+    );
+  }
+  // errorsForDecimalOpts already rejects a precision over 18 on INT64
+  if (decimal && field.primitiveType !== 'INT64' && decimal.precision > maxDecimalPrecision(field)) {
+    errors.push(`${prefix}, precision ${decimal.precision} is too large for primitive type ${field.primitiveType}`);
+  }
+
+  return errors;
+}
+
+/** Largest DECIMAL precision a primitive type can hold, following parquet-rs */
+function maxDecimalPrecision(field: ParquetField): number {
+  switch (field.primitiveType) {
+    case 'INT32':
+      return 9;
+    case 'INT64':
+      return 18;
+    case 'FIXED_LEN_BYTE_ARRAY':
+      // log10(2^(8n-1) - 1), computed from the exponent so that wide fields don't overflow to Infinity
+      return field.typeLength ? Math.floor((8 * field.typeLength - 1) * Math.log10(2)) : 0;
+    default:
+      return Infinity;
+  }
 }

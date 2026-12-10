@@ -2,6 +2,7 @@
 // Thanks to https://github.com/kbajalc/parquets for some of the code.
 import { PrimitiveType, OriginalType, ParquetType, FieldDefinition, ParquetField } from './declare';
 import { Options } from './codec/types';
+import type { LogicalType } from '../gen-nodejs/parquet_types';
 import type { Document as BsonDocument } from 'bson';
 // BSON uses top level awaits, so use require for now
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -56,30 +57,73 @@ export function getParquetTypeDataObject(
     }
   } else if (field?.logicalType?.TIME) {
     const unit = field.logicalType.TIME.unit;
-    if (unit.MILLIS) {
-      return {
-        originalType: 'TIME_MILLIS',
-        primitiveType: 'INT32',
-        toPrimitive: toPrimitive_TIME,
-      };
+    if (!unit.MILLIS && !unit.MICROS && !unit.NANOS) {
+      throw new Error('TIME type must have a valid unit (MILLIS, MICROS, NANOS).');
     }
-    if (unit.MICROS) {
-      return {
-        originalType: 'TIME_MICROS',
-        primitiveType: 'INT64',
-        toPrimitive: toPrimitive_TIME,
-      };
-    }
-    if (unit.NANOS) {
-      return {
-        primitiveType: 'INT64',
-        toPrimitive: toPrimitive_TIME,
-      };
-    }
-    throw new Error('TIME type must have a valid unit (MILLIS, MICROS, NANOS).');
+    return {
+      originalType: originalTypeFromLogicalType(field.logicalType),
+      primitiveType: unit.MILLIS ? 'INT32' : 'INT64',
+      toPrimitive: toPrimitive_TIME,
+    };
   } else {
     return PARQUET_LOGICAL_TYPE_DATA[type];
   }
+}
+
+/**
+ * A field typed only by a logical type is written by its primitive type. Check that a value also fits the
+ * logical type, so the file doesn't record a type that its data breaks.
+ */
+export function checkLogicalTypeValue(field: ParquetField, value: unknown) {
+  const logicalType = field.logicalType;
+  if (!logicalType || field.originalType) return;
+
+  if (logicalType.INTEGER) {
+    const originalType = originalTypeFromLogicalType(logicalType);
+    if (originalType) toPrimitive(originalType, value, field);
+  } else if (logicalType.DECIMAL && (field.primitiveType === 'INT32' || field.primitiveType === 'INT64')) {
+    // INT32 and INT64 decimals take the unscaled integer
+    const { precision, scale } = logicalType.DECIMAL;
+    let unscaled: bigint;
+    try {
+      unscaled = BigInt(value as bigint | number | string);
+    } catch {
+      throw new Error(`invalid value for DECIMAL(${precision}, ${scale}): ${value}, expected an unscaled integer`);
+    }
+    const limit = 10n ** BigInt(precision);
+    if (unscaled <= -limit || unscaled >= limit) {
+      throw new Error(`invalid value for DECIMAL(${precision}, ${scale}): ${value}, has more than ${precision} digits`);
+    }
+  }
+}
+
+/**
+ * Legacy converted type matching a logical type, for readers that predate logical types.
+ * See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
+ */
+export function originalTypeFromLogicalType(logicalType: LogicalType): OriginalType | undefined {
+  if (logicalType.STRING) return 'UTF8';
+  if (logicalType.MAP) return 'MAP';
+  if (logicalType.LIST) return 'LIST';
+  if (logicalType.ENUM) return 'ENUM';
+  if (logicalType.DECIMAL) return 'DECIMAL';
+  if (logicalType.DATE) return 'DATE';
+  if (logicalType.JSON) return 'JSON';
+  if (logicalType.BSON) return 'BSON';
+  if (logicalType.TIME) {
+    if (logicalType.TIME.unit?.MILLIS) return 'TIME_MILLIS';
+    if (logicalType.TIME.unit?.MICROS) return 'TIME_MICROS';
+  }
+  // Also used for isAdjustedToUTC=false, as LogicalTypes.md asks for older readers
+  if (logicalType.TIMESTAMP) {
+    if (logicalType.TIMESTAMP.unit?.MILLIS) return 'TIMESTAMP_MILLIS';
+    if (logicalType.TIMESTAMP.unit?.MICROS) return 'TIMESTAMP_MICROS';
+  }
+  if (logicalType.INTEGER && [8, 16, 32, 64].includes(logicalType.INTEGER.bitWidth)) {
+    const { bitWidth, isSigned } = logicalType.INTEGER;
+    return `${isSigned ? 'INT' : 'UINT'}_${bitWidth}` as OriginalType;
+  }
+  return undefined;
 }
 
 const PARQUET_LOGICAL_TYPES = new Set<string>([
