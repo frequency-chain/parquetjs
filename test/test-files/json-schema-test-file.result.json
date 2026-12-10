@@ -309,6 +309,31 @@
     "scale": null,
     "precision": null,
     "field_id": null,
-    "logicalType": null
+    "logicalType": {
+      "STRING": null,
+      "MAP": null,
+      "LIST": null,
+      "ENUM": null,
+      "DECIMAL": null,
+      "DATE": null,
+      "TIME": {
+        "isAdjustedToUTC": false,
+        "unit": {
+          "MILLIS": {},
+          "MICROS": null,
+          "NANOS": null
+        }
+      },
+      "TIMESTAMP": null,
+      "INTEGER": null,
+      "UNKNOWN": null,
+      "JSON": null,
+      "BSON": null,
+      "UUID": null,
+      "FLOAT16": null,
+      "VARIANT": null,
+      "GEOMETRY": null,
+      "GEOGRAPHY": null
+    }
   }
 ]

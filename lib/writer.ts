@@ -395,6 +395,8 @@ function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   }
   if (column.originalType) {
     value = parquet_types.toPrimitive(column.originalType, value, column);
+  } else {
+    value = parquet_types.toStoredLogicalTypeValue(column, value);
   }
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);
@@ -409,8 +411,11 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   statistics.max_value =
     statistics.max_value === undefined ? null : encodeStatisticsValue(statistics.max_value, column);
 
-  statistics.max = statistics.max_value;
-  statistics.min = statistics.min_value;
+  // The deprecated min/max use signed order, so leave them out for unsigned integers, whose min/max are unsigned
+  if (!parquet_types.isUnsignedInteger(column)) {
+    statistics.max = statistics.max_value;
+    statistics.min = statistics.min_value;
+  }
 
   return new parquet_thrift.Statistics(statistics);
 }
@@ -828,16 +833,22 @@ function encodeFooter(
       schemaElem.type = parquet_thrift.Type[field.primitiveType!];
     }
 
+    if (field.logicalType) {
+      // Copy into thrift structs, so logical types given as plain objects serialize too
+      schemaElem.logicalType = new parquet_thrift.LogicalType(field.logicalType);
+    }
+
+    // Only the field type sets the converted type. ParquetReader picks its type from the converted type alone,
+    // so deriving one from the logical type would make it convert values the writer stored as they were given.
+    // Readers that know logical types derive the converted type themselves.
     if (field.originalType) {
       schemaElem.converted_type = parquet_thrift.ConvertedType[field.originalType];
     }
 
     // Support Decimal
-    switch (schemaElem.converted_type) {
-      case ConvertedType.DECIMAL:
-        schemaElem.precision = field.precision;
-        schemaElem.scale = field.scale || 0;
-        break;
+    if (schemaElem.converted_type === ConvertedType.DECIMAL || schemaElem.logicalType?.DECIMAL) {
+      schemaElem.precision = field.precision;
+      schemaElem.scale = field.scale || 0;
     }
 
     schemaElem.type_length = field.typeLength;

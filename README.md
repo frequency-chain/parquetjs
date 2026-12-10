@@ -110,6 +110,29 @@ var schema = new parquet.ParquetSchema({
 });
 ```
 
+### Logical Types
+
+A field can carry a [logical type](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md) next to its primitive type. It is written to the file footer, so readers that know logical types (Spark, pyarrow, DuckDB, parquet-rs) read the column as that type. The logical type can be given as a plain object or with the thrift classes from `gen-nodejs/parquet_types`.
+
+```js
+var schema = new parquet.ParquetSchema({
+  // microseconds since the epoch, read as a UTC timestamp
+  created_at: {
+    type: 'INT64',
+    logicalType: { TIMESTAMP: { isAdjustedToUTC: true, unit: { MICROS: {} } } },
+  },
+  // the unscaled integer: 12345 is 123.45
+  amount: { type: 'INT64', logicalType: { DECIMAL: { precision: 12, scale: 2 } } },
+});
+```
+
+- Values are given as the primitive type stores them: `INT64` + `TIMESTAMP(MICROS)` takes the microseconds, and `INT32`/`INT64` + `DECIMAL` takes the unscaled integer. This differs from `type: 'TIMESTAMP_MICROS'` (takes a `Date`) and `type: 'DECIMAL'` (takes the decimal number).
+- `INTEGER` values, and `DECIMAL` values on `INT32`/`INT64`, are checked against the bit width and the precision when a row is appended.
+- `ParquetSchema` throws when the logical type doesn't fit the field: a different converted type (`type: 'UTF8'` with `JSON`), a primitive type it can't annotate (`STRING` on `INT64`), or a `DECIMAL` precision or scale that differs from the field's.
+- `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
+- Unsigned 32- and 64-bit `INTEGER` values take the full unsigned range. They are stored with the same bits as a signed value, which is how `ParquetReader` reads them back (`2 ** 32 - 1` as `-1`); that signed value is accepted when writing too.
+- `FLOAT16` columns are written without statistics, even with `statistics: true`, because min and max would be compared as bytes.
+
 ### Helper Functions
 
 ```js
