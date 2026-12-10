@@ -293,6 +293,36 @@ describe('Logical type values', function () {
     await write({ type: 'INT64', logicalType: int(64, false) }, 2n ** 63n - 1n);
   });
 
+  // The footer as written, without the decoding ParquetReader applies to the statistics
+  const rawFooter = (filename: string) => {
+    const buffer = fs.readFileSync(filename);
+    const metadata = new FileMetaData();
+    parquet_util.decodeThrift(metadata, buffer, buffer.length - 8 - buffer.readUInt32LE(buffer.length - 8));
+    return metadata;
+  };
+
+  it('leaves out the deprecated min/max for UINT_* field types, and reads min/max from min_value/max_value', async function () {
+    const filename = 'uint-field-statistics.parquet';
+    const writer = await ParquetWriter.openFile(
+      new ParquetSchema({ u32: { type: 'UINT_32' }, i32: { type: 'INT32' } }),
+      filename
+    );
+    await writer.appendRow({ u32: 0, i32: 0 });
+    await writer.appendRow({ u32: 2 ** 31 - 1, i32: 7 });
+    await writer.close();
+
+    const [rawU32, rawI32] = rawFooter(filename).row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+    expect([rawU32.min, rawU32.max]).to.deep.equal([null, null]);
+    expect(rawU32.min_value).to.not.equal(null);
+    expect(rawI32.min).to.not.equal(null);
+
+    const reader = await ParquetReader.openFile(filename);
+    const [u32, i32] = reader.metadata!.row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+    await reader.close();
+    expect([u32.min, u32.max]).to.deep.equal([0, 2 ** 31 - 1]);
+    expect([i32.min, i32.max]).to.deep.equal([0, 7]);
+  });
+
   // ParquetReader ignores the logical type, so it reads the upper half back as the signed value with the same bits
   it('writes the upper half of unsigned 32/64-bit INTEGER values', async function () {
     const schema = new ParquetSchema({
@@ -331,10 +361,7 @@ describe('Logical type values', function () {
     expect([u64.min_value, u64.max_value]).to.deep.equal([1n, -1n]);
 
     // the deprecated min/max use signed order, so unsigned columns leave them out
-    const buffer = fs.readFileSync('logical-type-unsigned-1.parquet');
-    const metadata = new FileMetaData();
-    parquet_util.decodeThrift(metadata, buffer, buffer.length - 8 - buffer.readUInt32LE(buffer.length - 8));
-    for (const column of metadata.row_groups[0].columns) {
+    for (const column of rawFooter('logical-type-unsigned-1.parquet').row_groups[0].columns) {
       expect(column.meta_data!.statistics!.min_value, 'min_value').to.not.equal(null);
       expect(column.meta_data!.statistics!.min, 'min').to.equal(null);
       expect(column.meta_data!.statistics!.max, 'max').to.equal(null);
