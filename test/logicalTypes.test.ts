@@ -264,14 +264,72 @@ describe('Logical type values', function () {
 
   it('rejects INTEGER values outside the bit width', async function () {
     await rejects({ type: 'INT32', logicalType: int(8, true) }, 300, 'invalid value for INT8: 300');
-    await rejects({ type: 'INT32', logicalType: int(32, false) }, -1, 'invalid value for UINT32: -1');
-    await rejects({ type: 'INT64', logicalType: int(64, false) }, -1n, 'invalid value for UINT64: -1');
+    await rejects({ type: 'INT32', logicalType: int(16, false) }, -1, 'invalid value for UINT16: -1');
+    await rejects({ type: 'INT32', logicalType: int(32, false) }, 2 ** 32, 'invalid value for UINT32: 4294967296');
+    await rejects(
+      { type: 'INT32', logicalType: int(32, false) },
+      -(2 ** 31) - 1,
+      'invalid value for UINT32: -2147483649'
+    );
+    await rejects(
+      { type: 'INT64', logicalType: int(64, false) },
+      2n ** 64n,
+      'invalid value for UINT64: 18446744073709551616'
+    );
+    await rejects(
+      { type: 'INT64', logicalType: int(64, false) },
+      -(2n ** 63n) - 1n,
+      'invalid value for UINT64: -9223372036854775809'
+    );
+    await rejects({ type: 'INT32', logicalType: int(32, false) }, 1.5, 'invalid value for UINT32: 1.5');
   });
 
   it('accepts INTEGER values within the bit width', async function () {
     await write({ type: 'INT32', logicalType: int(8, true) }, -128);
     await write({ type: 'INT32', logicalType: int(16, false) }, 65535);
     await write({ type: 'INT64', logicalType: int(64, false) }, 2n ** 63n - 1n);
+  });
+
+  // ParquetReader ignores the logical type, so it reads the upper half back as the signed value with the same bits
+  it('writes the upper half of unsigned 32/64-bit INTEGER values', async function () {
+    const schema = new ParquetSchema({
+      u32: { type: 'INT32', logicalType: int(32, false) },
+      u64: { type: 'INT64', logicalType: int(64, false) },
+    });
+    const readBack = async (rows: ParquetRecord[], filename: string) => {
+      const writer = await ParquetWriter.openFile(schema, filename);
+      for (const row of rows) await writer.appendRow(row);
+      await writer.close();
+      const reader = await ParquetReader.openFile(filename);
+      const cursor = reader.getCursor();
+      const result = [];
+      let row;
+      while ((row = await cursor.next())) result.push(row);
+      const statistics = reader.metadata!.row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+      await reader.close();
+      return { rows: result, statistics };
+    };
+
+    const first = await readBack(
+      [
+        { u32: 1, u64: 1n },
+        { u32: 2 ** 32 - 1, u64: 2n ** 64n - 1n },
+      ],
+      'logical-type-unsigned-1.parquet'
+    );
+    expect(first.rows).to.deep.equal([
+      { u32: 1, u64: 1n },
+      { u32: -1, u64: -1n },
+    ]);
+
+    // min and max in unsigned order, stored with the same bits as the values
+    const [u32, u64] = first.statistics;
+    expect([u32.min_value, u32.max_value]).to.deep.equal([1, -1]);
+    expect([u64.min_value, u64.max_value]).to.deep.equal([1n, -1n]);
+
+    // the signed values read back are accepted and write the same bits again
+    const second = await readBack(first.rows, 'logical-type-unsigned-2.parquet');
+    expect(second.rows).to.deep.equal(first.rows);
   });
 
   it('rejects INT32/INT64 DECIMAL values with more digits than the precision', async function () {

@@ -130,6 +130,7 @@ var schema = new parquet.ParquetSchema({
 - `INTEGER` values, and `DECIMAL` values on `INT32`/`INT64`, are checked against the bit width and the precision when a row is appended.
 - `ParquetSchema` throws when the logical type doesn't fit the field: a different converted type (`type: 'UTF8'` with `JSON`), a primitive type it can't annotate (`STRING` on `INT64`), or a `DECIMAL` precision or scale that differs from the field's.
 - `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
+- Unsigned 32- and 64-bit `INTEGER` values take the full unsigned range. They are stored with the same bits as a signed value, which is how `ParquetReader` reads them back (`2 ** 32 - 1` as `-1`); that signed value is accepted when writing too.
 - `FLOAT16` columns are written without statistics, even with `statistics: true`, because min and max would be compared as bytes.
 
 ### Helper Functions

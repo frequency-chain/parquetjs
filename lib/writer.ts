@@ -395,6 +395,8 @@ function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   }
   if (column.originalType) {
     value = parquet_types.toPrimitive(column.originalType, value, column);
+  } else {
+    value = parquet_types.toStoredLogicalTypeValue(column, value);
   }
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);

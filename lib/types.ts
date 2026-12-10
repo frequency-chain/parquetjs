@@ -70,13 +70,37 @@ export function getParquetTypeDataObject(
   }
 }
 
+/** Bit width of an unsigned 32/64-bit INTEGER logical type, whose upper half doesn't fit the signed primitive type */
+function unsignedBitWidth(field: ParquetField | Options): 32 | 64 | undefined {
+  const integer = field.logicalType?.INTEGER;
+  if (field.originalType || !integer || integer.isSigned) return undefined;
+  return integer.bitWidth === 32 || integer.bitWidth === 64 ? integer.bitWidth : undefined;
+}
+
 /**
  * A field typed only by a logical type is written by its primitive type. Check that a value also fits the
- * logical type, so the file doesn't record a type that its data breaks.
+ * logical type, so the file doesn't record a type that its data breaks. Returns the value to compare for
+ * statistics: unsigned 32/64-bit values as unsigned, since readers order them that way.
  */
-export function checkLogicalTypeValue(field: ParquetField, value: unknown) {
+export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
   const logicalType = field.logicalType;
-  if (!logicalType || field.originalType) return;
+  if (!logicalType || field.originalType) return value;
+
+  const bitWidth = unsignedBitWidth(field);
+  if (bitWidth) {
+    // Also accepts the signed value with the same bits, which is how ParquetReader reads it back
+    let v: bigint | undefined;
+    try {
+      v = BigInt(value as bigint | number | string);
+    } catch {
+      // reported below
+    }
+    if (v === undefined || v < -(2n ** BigInt(bitWidth - 1)) || v >= 2n ** BigInt(bitWidth)) {
+      throw new Error(`invalid value for UINT${bitWidth}: ${value}`);
+    }
+    const unsigned = BigInt.asUintN(bitWidth, v);
+    return bitWidth === 32 ? Number(unsigned) : unsigned;
+  }
 
   if (logicalType.INTEGER) {
     const originalType = originalTypeFromLogicalType(logicalType);
@@ -95,6 +119,15 @@ export function checkLogicalTypeValue(field: ParquetField, value: unknown) {
       throw new Error(`invalid value for DECIMAL(${precision}, ${scale}): ${value}, has more than ${precision} digits`);
     }
   }
+  return value;
+}
+
+/** The value as the primitive type stores it: unsigned 32/64-bit values as the signed value with the same bits */
+export function toStoredLogicalTypeValue(field: ParquetField | Options, value: unknown): unknown {
+  const bitWidth = unsignedBitWidth(field);
+  if (!bitWidth) return value;
+  const signed = BigInt.asIntN(bitWidth, BigInt(value as bigint | number | string));
+  return bitWidth === 32 ? Number(signed) : signed;
 }
 
 /**
