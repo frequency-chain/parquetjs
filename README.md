@@ -110,6 +110,32 @@ var schema = new parquet.ParquetSchema({
 });
 ```
 
+### Logical Types
+
+A field can carry a [logical type](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md) next to its primitive type. It is written to the file footer, so readers that know logical types (Spark, pyarrow, DuckDB, parquet-rs) read the column as that type. The logical type can be given as a plain object or with the thrift classes from `gen-nodejs/parquet_types`.
+
+```js
+var schema = new parquet.ParquetSchema({
+  // microseconds since the epoch, read as a UTC timestamp
+  created_at: {
+    type: 'INT64',
+    logicalType: { TIMESTAMP: { isAdjustedToUTC: true, unit: { MICROS: {} } } },
+  },
+  // the unscaled integer: 12345 is 123.45
+  amount: { type: 'INT64', logicalType: { DECIMAL: { precision: 12, scale: 2 } } },
+});
+```
+
+- Values are given as the primitive type stores them: `INT64` + `TIMESTAMP(MICROS)` takes the microseconds, and `INT32`/`INT64` + `DECIMAL` takes the unscaled integer. This differs from `type: 'TIMESTAMP_MICROS'` (takes a `Date`) and `type: 'DECIMAL'` (takes the decimal number). `TIME` is the exception: it takes `{ value, unit, isAdjustedToUTC }`, as `createTimeField` builds it.
+- A `DECIMAL` logical type fills in the field's `precision` and `scale` when the field leaves them out.
+- The converted type comes from the field type only (`type: 'TIMESTAMP_MICROS'`), not from the logical type.
+- On `INT32`/`INT64`, a value must be an integer (a `Date` or `1.5` is rejected) that fits the logical type: the `INTEGER` bit width, or the `DECIMAL` precision. A `DECIMAL` on `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY` takes the unscaled value as big-endian two's-complement bytes, also checked against the precision. `UNKNOWN` takes only nulls. This is checked when a row is appended.
+- Unsigned 32- and 64-bit `INTEGER` values take the full unsigned range. They are stored with the same bits as a signed value, which is how `ParquetReader` reads them back (`2 ** 32 - 1` as `-1`); that signed value is accepted when writing too. Their statistics are ordered as unsigned, and the deprecated signed `min`/`max` statistics are left out, as for `UINT_*` field types.
+- `ParquetSchema` throws when the logical type doesn't fit the field, so the writer can't produce files that strict readers such as parquet-rs refuse to open: a different converted type than the field type implies (`type: 'UTF8'` with `JSON`), a primitive type it can't annotate (`STRING` on `INT64`), a `DECIMAL` precision or scale that differs from the field's, a `TIME` or `TIMESTAMP` without exactly one unit, an `UNKNOWN` field that is required, and `LIST`, `MAP` and `VARIANT` groups without the structure LogicalTypes.md describes, including its field names (`list`/`element`, `key_value`/`key`/`value`, `metadata`/`value`). `TIMESTAMP` is supported on `INT64` only, not on the 12-byte `FIXED_LEN_BYTE_ARRAY` the specification also allows.
+- `type: 'ENUM'` with an `ENUM` logical type writes the `ENUM` converted type, so the two agree. A plain `type: 'ENUM'` keeps `UTF8`.
+- Statistics are computed from the stored values, in the order of the column's type: strings by their UTF-8 bytes, `DECIMAL` on `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY` by the signed value they encode. `FLOAT16`, `GEOMETRY` and `GEOGRAPHY` columns are written without statistics, even with `statistics: true`: `FLOAT16` would be compared as bytes but readers order it numerically, and the other two have no sort order.
+- `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
+
 ### Helper Functions
 
 ```js

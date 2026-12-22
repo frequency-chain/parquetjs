@@ -389,13 +389,21 @@ function encodeValues(type: string, encoding: ParquetCodec, values: number[], op
   return parquet_codec[encoding].encodeValues(type, values, opts);
 }
 
+/**
+ * A value as the column stores it, through the same conversion as the data in shredRecord: a string as its UTF-8
+ * bytes, a Date as a number of the column's unit, a TIME object as its integer, an unsigned value as the signed
+ * value with the same bits
+ */
+function storedValue(value: unknown, column: ParquetField | Options): unknown {
+  const type = column.originalType || column.primitiveType;
+  return parquet_types.toPrimitive(type, parquet_types.toStoredLogicalTypeValue(column, value), column);
+}
+
 function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   if (value === undefined) {
     return Buffer.alloc(0);
   }
-  if (column.originalType) {
-    value = parquet_types.toPrimitive(column.originalType, value, column);
-  }
+  value = storedValue(value, column);
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);
   }
@@ -409,50 +417,74 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   statistics.max_value =
     statistics.max_value === undefined ? null : encodeStatisticsValue(statistics.max_value, column);
 
-  statistics.max = statistics.max_value;
-  statistics.min = statistics.min_value;
+  // The deprecated min/max use signed order, so leave them out for unsigned integers, whose min/max are unsigned
+  if (!parquet_types.isUnsignedInteger(column)) {
+    statistics.max = statistics.max_value;
+    statistics.min = statistics.min_value;
+  }
 
   return new parquet_thrift.Statistics(statistics);
 }
 
-function compareStatisticsBuffer<T extends Uint8Array>(
-  potential: T,
-  statistics: parquet_thrift.Statistics
-): { min_value?: T; max_value?: T } {
-  const result: { min_value?: T; max_value?: T } = {};
-  // === 1 means the first value is greater
-  if (statistics.max_value !== undefined && Buffer.compare(potential, statistics.max_value) === 1) {
-    result.max_value = potential;
+/**
+ * The key a column's min and max are ordered by: the stored value, in the order of the column's type, so that
+ * values given in different forms ('10' and 9, a Date and microseconds, TIME objects) compare by what is written.
+ * - BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY: unsigned byte-wise (STRING, ENUM, JSON, BSON, UUID); strings by their UTF-8
+ *   bytes, as JavaScript would order them by UTF-16 code units, which puts U+E000 after U+10000
+ * - DECIMAL stored as bytes: the signed number they encode (LogicalTypes.md)
+ * - unsigned integers: unsigned, although they are stored as the signed value with the same bits
+ */
+function statisticsKey(value: unknown, column: ParquetField | Options): unknown {
+  const stored = storedValue(value, column);
+  if (column.primitiveType === 'BYTE_ARRAY' || column.primitiveType === 'FIXED_LEN_BYTE_ARRAY') {
+    const isDecimal = column.logicalType?.DECIMAL || column.originalType === 'DECIMAL';
+    return isDecimal ? parquet_types.decimalFromBytes(stored as Uint8Array) : stored;
   }
-  // Flip the order for min
-  if (statistics.min_value !== undefined && Buffer.compare(statistics.min_value, potential) === 1) {
-    result.min_value = potential;
+  if (parquet_types.isUnsignedInteger(column)) {
+    return BigInt.asUintN(column.primitiveType === 'INT32' ? 32 : 64, BigInt(stored as number | bigint));
   }
-  return result;
+  return stored;
 }
 
-function compareStatisticsGtLt<T>(
-  potential: T,
-  statistics: parquet_thrift.Statistics
-): { min_value?: T; max_value?: T } {
-  const result: { min_value?: T; max_value?: T } = {};
-  // === 1 means the first value is greater
-  if (statistics.max_value !== undefined && potential > statistics.max_value) {
-    result.max_value = potential;
-  }
-  // Flip the order for min
-  if (statistics.min_value !== undefined && statistics.min_value > potential) {
-    result.min_value = potential;
-  }
-  return result;
+function isGreater(a: unknown, b: unknown): boolean {
+  if (parquet_types.isUint8Array(a) && parquet_types.isUint8Array(b)) return Buffer.compare(a, b) === 1;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (a as any) > (b as any);
 }
 
-function compareStatistics<T extends Uint8Array | number | string | bigint | boolean | Date>(
-  potential: T,
-  statistics: parquet_thrift.Statistics
-): { min_value?: T; max_value?: T } {
-  if (parquet_types.isUint8Array(potential)) return compareStatisticsBuffer(potential, statistics);
-  return compareStatisticsGtLt(potential, statistics);
+/**
+ * Tracks the min and max of a column, as the values were given. The key of each extremum is converted once, when it
+ * is set, so that a large extremum isn't converted again for every value that is compared with it.
+ */
+class StatisticsRange {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  min_value?: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  max_value?: any;
+  private minKey?: unknown;
+  private maxKey?: unknown;
+  private empty = true;
+
+  constructor(private column: ParquetField | Options) {}
+
+  add(value: unknown) {
+    if (value === undefined) return;
+    const key = statisticsKey(value, this.column);
+    if (this.empty) {
+      this.empty = false;
+      this.min_value = this.max_value = value;
+      this.minKey = this.maxKey = key;
+      return;
+    }
+    if (isGreater(key, this.maxKey)) {
+      this.max_value = value;
+      this.maxKey = key;
+    }
+    if (isGreater(this.minKey, key)) {
+      this.min_value = value;
+      this.minKey = key;
+    }
+  }
 }
 
 async function encodePages(
@@ -478,21 +510,20 @@ async function encodePages(
     if (opts.bloomFilters && columnPath in opts.bloomFilters) {
       const splitBlockBloomFilter = opts.bloomFilters[columnPath];
       values.values!.forEach((v) => splitBlockBloomFilter.insert(v));
+      // Unsigned values are stored as the signed value with the same bits, which ParquetReader returns; also add
+      // them as written, so that checking either form finds them
+      if (parquet_types.isUnsignedInteger(field)) {
+        values.distinct_values!.forEach((v) => splitBlockBloomFilter.insert(v as number | bigint));
+      }
     }
 
     let statistics: parquet_thrift.Statistics = {};
     if (field.statistics !== false) {
       statistics = {};
-      [...values.distinct_values!].forEach((v, i) => {
-        if (i === 0) {
-          statistics.max_value = v;
-          statistics.min_value = v;
-        } else {
-          const { min_value, max_value } = compareStatistics(v, statistics);
-          if (min_value !== undefined) statistics.min_value = min_value;
-          if (max_value !== undefined) statistics.max_value = max_value;
-        }
-      });
+      const range = new StatisticsRange(field);
+      values.distinct_values!.forEach((v) => range.add(v));
+      statistics.min_value = range.min_value;
+      statistics.max_value = range.max_value;
 
       statistics.null_count = new Int64(values.dlevels!.length - values.values!.length);
       statistics.distinct_count = new Int64(values.distinct_values!.size);
@@ -689,6 +720,7 @@ async function encodeColumnChunk(
 
   /* prepare statistics */
   const statistics: parquet_thrift.Statistics = {};
+  const range = new StatisticsRange(opts.column);
   const distinct_values = new Set();
   statistics.null_count = new Int64(0);
   statistics.distinct_count = new Int64(0);
@@ -698,19 +730,8 @@ async function encodeColumnChunk(
     const page = pages[i];
 
     if (opts.column.statistics !== false) {
-      if (i === 0) {
-        statistics.max_value = page.statistics.max_value;
-        statistics.min_value = page.statistics.min_value;
-      } else {
-        if (page.statistics.min_value !== undefined) {
-          const { min_value } = compareStatistics(page.statistics.min_value, statistics);
-          if (min_value !== undefined) statistics.min_value = min_value;
-        }
-        if (page.statistics.max_value !== undefined) {
-          const { max_value } = compareStatistics(page.statistics.max_value, statistics);
-          if (max_value !== undefined) statistics.max_value = max_value;
-        }
-      }
+      range.add(page.statistics.min_value);
+      range.add(page.statistics.max_value);
       statistics.null_count.setValue(statistics.null_count.valueOf() + (page.statistics.null_count?.valueOf() || 0));
       page.distinct_values.forEach((value: unknown) => distinct_values.add(value));
 
@@ -733,6 +754,8 @@ async function encodeColumnChunk(
   }
 
   if (opts.column.statistics !== false) {
+    statistics.min_value = range.min_value;
+    statistics.max_value = range.max_value;
     statistics.distinct_count = new Int64(distinct_values.size);
     metadata.statistics = encodeStatistics(statistics, opts.column);
     if (opts.pageIndex !== false) {
@@ -828,16 +851,28 @@ function encodeFooter(
       schemaElem.type = parquet_thrift.Type[field.primitiveType!];
     }
 
+    if (field.logicalType) {
+      // Copy into thrift structs, so logical types given as plain objects serialize too
+      schemaElem.logicalType = new parquet_thrift.LogicalType(field.logicalType);
+      // The Variant spec requires the annotation to carry its version
+      if (schemaElem.logicalType.VARIANT) {
+        schemaElem.logicalType.VARIANT = new parquet_thrift.VariantType({
+          specification_version: field.logicalType.VARIANT?.specification_version ?? 1,
+        });
+      }
+    }
+
+    // Only the field type sets the converted type. ParquetReader picks its type from the converted type alone,
+    // so deriving one from the logical type would make it convert values the writer stored as they were given.
+    // Readers that know logical types derive the converted type themselves.
     if (field.originalType) {
       schemaElem.converted_type = parquet_thrift.ConvertedType[field.originalType];
     }
 
     // Support Decimal
-    switch (schemaElem.converted_type) {
-      case ConvertedType.DECIMAL:
-        schemaElem.precision = field.precision;
-        schemaElem.scale = field.scale || 0;
-        break;
+    if (schemaElem.converted_type === ConvertedType.DECIMAL || schemaElem.logicalType?.DECIMAL) {
+      schemaElem.precision = field.precision;
+      schemaElem.scale = field.scale || 0;
     }
 
     schemaElem.type_length = field.typeLength;
