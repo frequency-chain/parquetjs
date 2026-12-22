@@ -90,16 +90,36 @@ export function decimalFromBytes(bytes: Uint8Array): bigint {
 }
 
 /** A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes the unscaled value as bytes, which must fit the precision */
-function checkDecimalBytes(precision: number, scale: number, value: unknown) {
+function checkDecimalBytes(precision: number, scale: number, typeLength: number | undefined, value: unknown) {
   const label = `DECIMAL(${precision}, ${scale})`;
   if (!isUint8Array(value)) {
     throw new Error(`invalid value for ${label}: ${value}, expected the unscaled value as big-endian bytes`);
   }
   const bytes = Buffer.from(value);
+  if (typeLength !== undefined) checkFixedLength(label, typeLength, bytes);
   const unscaled = decimalFromBytes(bytes);
-  if (unscaled <= -(10n ** BigInt(precision)) || unscaled >= 10n ** BigInt(precision)) {
+  // The digit count avoids computing 10n ** precision, which is unbounded on BYTE_ARRAY
+  const digits = (unscaled < 0n ? -unscaled : unscaled).toString().length;
+  if (digits > precision) {
     throw new Error(
       `invalid value for ${label}: ${bytes.toString('hex')} (${unscaled}), has more than ${precision} digits`
+    );
+  }
+}
+
+function checkFixedLength(label: string, typeLength: number, value: unknown) {
+  if (!isUint8Array(value) || value.length !== typeLength) {
+    throw new Error(`invalid value for ${label}: ${value}, expected ${typeLength} bytes`);
+  }
+}
+
+/** A TIME takes { value, unit, isAdjustedToUTC }, with the unit of the field */
+function checkTimeValue(unit: string, value: unknown) {
+  const time = value as { value?: unknown; unit?: unknown } | null;
+  if (typeof time !== 'object' || time === null || time.unit !== unit || toInteger(time.value) === undefined) {
+    throw new Error(
+      `invalid value for TIME(${unit}): ${JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v))}, ` +
+        `expected { value: <integer>, unit: '${unit}', isAdjustedToUTC: <boolean> }`
     );
   }
 }
@@ -124,7 +144,7 @@ function toInteger(value: unknown): bigint | undefined {
  * and the integer must fit the logical type: "Implementations must not write values that are larger than the
  * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
  * bigint for INT64: unsigned values as unsigned, which is their sort order.
- * TIME is left out: it takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
+ * TIME takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
  * values at all. A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes bytes, checked against the precision, also
  * with `type: 'DECIMAL'`.
  */
@@ -135,10 +155,24 @@ export function checkLogicalTypeValue(field: ParquetField, value: unknown): unkn
     (logicalType?.DECIMAL || field.originalType === 'DECIMAL') &&
     (field.primitiveType === 'BYTE_ARRAY' || field.primitiveType === 'FIXED_LEN_BYTE_ARRAY')
   ) {
-    checkDecimalBytes(field.precision!, field.scale ?? 0, value);
+    checkDecimalBytes(
+      field.precision!,
+      field.scale ?? 0,
+      field.primitiveType === 'FIXED_LEN_BYTE_ARRAY' ? field.typeLength : undefined,
+      value
+    );
     return value;
   }
-  if (!logicalType || field.originalType || logicalType.TIME) return value;
+  if (logicalType?.TIME) {
+    const unit = (['MILLIS', 'MICROS', 'NANOS'] as const).find((key) => logicalType.TIME!.unit[key]);
+    if (unit) checkTimeValue(unit, value);
+    return value;
+  }
+  if (field.primitiveType === 'FIXED_LEN_BYTE_ARRAY' && (logicalType?.UUID || logicalType?.FLOAT16)) {
+    checkFixedLength(logicalType.UUID ? 'UUID' : 'FLOAT16', logicalType.UUID ? 16 : 2, value);
+    return value;
+  }
+  if (!logicalType || field.originalType) return value;
   if (logicalType.UNKNOWN) {
     // "The UNKNOWN type can be used to annotate a column that is always null"
     throw new Error(`invalid value for UNKNOWN: ${value}, the column is always null`);

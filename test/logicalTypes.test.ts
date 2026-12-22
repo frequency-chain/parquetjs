@@ -803,10 +803,24 @@ describe('Logical type values', function () {
     }
     expect(String(error)).to.include(message);
   };
+  // The error appendRow throws, if any: the value has to be rejected at that point and not when the file closes
+  const append = async (field: FieldDefinition, value: unknown) => {
+    const writer = await ParquetWriter.openFile(new ParquetSchema({ col: field }), 'logical-type-values.parquet');
+    try {
+      await writer.appendRow({ col: value });
+    } catch (e) {
+      return String(e);
+    } finally {
+      await writer.close().catch(() => undefined);
+    }
+    return '';
+  };
   const int = (bitWidth: number, isSigned: boolean) =>
     new LogicalType({ INTEGER: new IntType({ bitWidth, isSigned }) });
   const decimal = (precision: number, scale: number) =>
     new LogicalType({ DECIMAL: new DecimalType({ precision, scale }) });
+  const uuidType = new LogicalType({ UUID: new UUIDType() });
+  const float16Type = new LogicalType({ FLOAT16: new Float16Type() });
 
   it('rejects INTEGER values outside the bit width', async function () {
     await rejects({ type: 'INT32', logicalType: int(8, true) }, 300, 'invalid value for INT8: 300');
@@ -970,6 +984,43 @@ describe('Logical type values', function () {
       Buffer.from('7fff', 'hex'),
       'invalid value for DECIMAL(4, 2): 7fff (32767), has more than 4 digits'
     );
+  });
+
+  it('checks DECIMAL bytes against a huge precision on BYTE_ARRAY without computing a power of ten', async function () {
+    const field: FieldDefinition = { type: 'BYTE_ARRAY', logicalType: decimal(1e9, 0) };
+    await write(field, Buffer.from('7fff', 'hex'));
+  });
+
+  it('checks fixed-width values when the row is appended', async function () {
+    const bytes = (n: number) => Buffer.alloc(n, 1);
+    expect(await append({ type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 16, logicalType: uuidType }, bytes(15))).to.include(
+      'invalid value for UUID'
+    );
+    expect(
+      await append({ type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 2, logicalType: float16Type }, bytes(3))
+    ).to.include('invalid value for FLOAT16');
+    expect(
+      await append({ type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 4, logicalType: decimal(9, 0) }, bytes(3))
+    ).to.include('invalid value for DECIMAL(9, 0)');
+    expect(await append({ type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 16, logicalType: uuidType }, bytes(16))).to.equal(
+      ''
+    );
+  });
+
+  it('checks the unit of TIME values when the row is appended', async function () {
+    const time = (unit: 'MILLIS' | 'MICROS') =>
+      ParquetFieldBuilder.createTimeField(
+        new TimeType({
+          isAdjustedToUTC: true,
+          unit: unit === 'MILLIS' ? MILLIS : MICROS,
+        }),
+        false
+      );
+    expect(await append(time('MILLIS'), { value: 5, unit: 'MICROS', isAdjustedToUTC: true })).to.include(
+      'invalid value for TIME(MILLIS): {"value":5,"unit":"MICROS","isAdjustedToUTC":true}, expected { value: <integer>, unit: \'MILLIS\''
+    );
+    expect(await append(time('MILLIS'), 5)).to.include('invalid value for TIME(MILLIS): 5');
+    expect(await append(time('MICROS'), { value: 5n, unit: 'MICROS', isAdjustedToUTC: true })).to.equal('');
   });
 
   it('finds unsigned values in the bloom filter as written and as read back', async function () {
