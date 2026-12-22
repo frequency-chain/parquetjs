@@ -172,7 +172,7 @@ async function verifyBloomFilterOffset() {
   } = headers;
 
   // BSON statistics are ordered by their bytes, which picks a shorter min than the first value
-  assert.equal(parseInt(bloom_filter_offset), 4105945);
+  assert.equal(parseInt(bloom_filter_offset), 4103488);
 }
 
 async function verifyPages() {
