@@ -186,9 +186,12 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       repetitionType: repetitionType,
       encoding: opts.encoding,
       // Readers order FLOAT16 numerically, but min and max would be compared as bytes. GEOMETRY and GEOGRAPHY have
-      // no sort order, so LogicalTypes.md says "no min/max statistics should be saved".
+      // no sort order, as has INTERVAL, so LogicalTypes.md says "no min/max statistics should be saved".
       statistics:
-        opts.logicalType?.FLOAT16 || opts.logicalType?.GEOMETRY || opts.logicalType?.GEOGRAPHY
+        opts.type === 'INTERVAL' ||
+        opts.logicalType?.FLOAT16 ||
+        opts.logicalType?.GEOMETRY ||
+        opts.logicalType?.GEOGRAPHY
           ? false
           : opts.statistics,
       compression: opts.compression,

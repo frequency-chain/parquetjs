@@ -350,6 +350,14 @@ describe('Statistics of logical type columns', function () {
     });
   });
 
+  it('writes no statistics for INTERVAL, which has no sort order', async function () {
+    const schema = new ParquetSchema({ interval: { type: 'INTERVAL' } });
+    const rows = [{ interval: { months: 1, days: 2, milliseconds: 3 } }];
+    expect(await footerStatistics(schema, rows, 'logical-type-interval-statistics.parquet')).to.deep.equal({
+      interval: undefined,
+    });
+  });
+
   it('writes no statistics for FLOAT16, which readers order numerically', async function () {
     const schema = new ParquetSchema({
       float16: {
