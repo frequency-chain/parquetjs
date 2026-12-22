@@ -139,6 +139,12 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       nameWithPath = `${path}.${nameWithPath}`;
     }
 
+    // A DECIMAL logical type gives the precision and scale the field leaves out
+    if (opts.logicalType?.DECIMAL) {
+      opts.precision ??= opts.logicalType.DECIMAL.precision;
+      opts.scale ??= opts.logicalType.DECIMAL.scale;
+    }
+
     const typeDef = opts.type ? parquet_types.getParquetTypeDataObject(opts.type, opts) : undefined;
     if (!typeDef) {
       fieldErrors.push(`Invalid parquet type: ${opts.type || 'missing type'}, for Column: ${nameWithPath}`);
