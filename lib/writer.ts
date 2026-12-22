@@ -831,6 +831,12 @@ function encodeFooter(
     if (field.logicalType) {
       // Copy into thrift structs, so logical types given as plain objects serialize too
       schemaElem.logicalType = new parquet_thrift.LogicalType(field.logicalType);
+      // The Variant spec requires the annotation to carry its version
+      if (schemaElem.logicalType.VARIANT) {
+        schemaElem.logicalType.VARIANT = new parquet_thrift.VariantType({
+          specification_version: field.logicalType.VARIANT?.specification_version ?? 1,
+        });
+      }
     }
 
     // Only the field type sets the converted type. ParquetReader picks its type from the converted type alone,

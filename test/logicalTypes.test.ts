@@ -190,6 +190,28 @@ describe('Logical types in the file footer', function () {
     expect(element.logicalType?.TIMESTAMP?.unit.MICROS).to.exist;
   });
 
+  it('writes the Variant specification version, defaulting to 1 without changing the schema', async function () {
+    const variant = new LogicalType({ VARIANT: new VariantType() });
+    const schema = new ParquetSchema({
+      v: {
+        logicalType: variant,
+        fields: { metadata: { type: 'BYTE_ARRAY' }, value: { type: 'BYTE_ARRAY' } },
+      },
+    });
+    const filename = 'logical-types-variant.parquet';
+    const writer = await ParquetWriter.openFile(schema, filename);
+    await writer.appendRow({ v: { metadata: Buffer.from([1]), value: Buffer.from([2]) } });
+    await writer.close();
+
+    const reader = await ParquetReader.openFile(filename);
+    const element = reader.metadata!.schema.find((e) => e.name === 'v')!;
+    await reader.close();
+    fs.unlinkSync(filename);
+
+    expect(element.logicalType?.VARIANT?.specification_version).to.equal(1);
+    expect(variant.VARIANT?.specification_version ?? null).to.equal(null);
+  });
+
   it('writes the logical type of nested LIST and MAP fields', function () {
     expect(column('list').num_children).to.equal(1);
     expect(column('list').logicalType?.LIST).to.exist;
