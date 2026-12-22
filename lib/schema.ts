@@ -139,6 +139,12 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       nameWithPath = `${path}.${nameWithPath}`;
     }
 
+    // A DECIMAL logical type gives the precision and scale the field leaves out
+    if (opts.logicalType?.DECIMAL) {
+      opts.precision ??= opts.logicalType.DECIMAL.precision;
+      opts.scale ??= opts.logicalType.DECIMAL.scale;
+    }
+
     const typeDef = opts.type ? parquet_types.getParquetTypeDataObject(opts.type, opts) : undefined;
     if (!typeDef) {
       fieldErrors.push(`Invalid parquet type: ${opts.type || 'missing type'}, for Column: ${nameWithPath}`);
@@ -179,7 +185,15 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       path: path.concat([name]),
       repetitionType: repetitionType,
       encoding: opts.encoding,
-      statistics: opts.statistics,
+      // Readers order FLOAT16 numerically, but min and max would be compared as bytes. GEOMETRY and GEOGRAPHY have
+      // no sort order, as has INTERVAL, so LogicalTypes.md says "no min/max statistics should be saved".
+      statistics:
+        opts.type === 'INTERVAL' ||
+        opts.logicalType?.FLOAT16 ||
+        opts.logicalType?.GEOMETRY ||
+        opts.logicalType?.GEOGRAPHY
+          ? false
+          : opts.statistics,
       compression: opts.compression,
       precision: opts.precision,
       scale: opts.scale,
