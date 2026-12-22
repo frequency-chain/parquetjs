@@ -250,8 +250,9 @@ export class ParquetReader {
             const field = this.schema.findField(col.meta_data!.path_in_schema);
             stats.max_value = decodeStatisticsValue(stats.max_value, field);
             stats.min_value = decodeStatisticsValue(stats.min_value, field);
-            stats.min = decodeStatisticsValue(stats.min, field);
-            stats.max = decodeStatisticsValue(stats.max, field);
+            // Writers leave out the deprecated min/max where signed order doesn't apply, e.g. for unsigned integers
+            stats.min = decodeStatisticsValue(stats.min, field) ?? stats.min_value;
+            stats.max = decodeStatisticsValue(stats.max, field) ?? stats.max_value;
           }
         })
       );

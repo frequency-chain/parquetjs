@@ -784,3 +784,259 @@ describe('Logical type validation', function () {
     );
   });
 });
+
+describe('Logical type values', function () {
+  const write = async (field: FieldDefinition, value: unknown) => {
+    const writer = await ParquetWriter.openFile(new ParquetSchema({ col: field }), 'logical-type-values.parquet');
+    try {
+      await writer.appendRow({ col: value });
+    } finally {
+      await writer.close();
+    }
+  };
+  const rejects = async (field: FieldDefinition, value: unknown, message: string) => {
+    let error: unknown;
+    try {
+      await write(field, value);
+    } catch (e) {
+      error = e;
+    }
+    expect(String(error)).to.include(message);
+  };
+  const int = (bitWidth: number, isSigned: boolean) =>
+    new LogicalType({ INTEGER: new IntType({ bitWidth, isSigned }) });
+  const decimal = (precision: number, scale: number) =>
+    new LogicalType({ DECIMAL: new DecimalType({ precision, scale }) });
+
+  it('rejects INTEGER values outside the bit width', async function () {
+    await rejects({ type: 'INT32', logicalType: int(8, true) }, 300, 'invalid value for INT8: 300');
+    await rejects({ type: 'INT32', logicalType: int(16, false) }, -1, 'invalid value for UINT16: -1');
+    await rejects({ type: 'INT32', logicalType: int(32, false) }, 2 ** 32, 'invalid value for UINT32: 4294967296');
+    await rejects(
+      { type: 'INT32', logicalType: int(32, false) },
+      -(2 ** 31) - 1,
+      'invalid value for UINT32: -2147483649'
+    );
+    await rejects(
+      { type: 'INT64', logicalType: int(64, false) },
+      2n ** 64n,
+      'invalid value for UINT64: 18446744073709551616'
+    );
+    await rejects(
+      { type: 'INT64', logicalType: int(64, false) },
+      -(2n ** 63n) - 1n,
+      'invalid value for UINT64: -9223372036854775809'
+    );
+    await rejects({ type: 'INT32', logicalType: int(32, false) }, 1.5, 'invalid value for UINT32: 1.5');
+  });
+
+  it('accepts INTEGER values within the bit width', async function () {
+    await write({ type: 'INT32', logicalType: int(8, true) }, -128);
+    await write({ type: 'INT32', logicalType: int(16, false) }, 65535);
+    await write({ type: 'INT64', logicalType: int(64, false) }, 2n ** 63n - 1n);
+  });
+
+  // The footer as written, without the decoding ParquetReader applies to the statistics
+  const rawFooter = (filename: string) => {
+    const buffer = fs.readFileSync(filename);
+    const metadata = new FileMetaData();
+    parquet_util.decodeThrift(metadata, buffer, buffer.length - 8 - buffer.readUInt32LE(buffer.length - 8));
+    return metadata;
+  };
+
+  it('leaves out the deprecated min/max for UINT_* field types, and reads min/max from min_value/max_value', async function () {
+    const filename = 'uint-field-statistics.parquet';
+    const writer = await ParquetWriter.openFile(
+      new ParquetSchema({ u32: { type: 'UINT_32' }, i32: { type: 'INT32' } }),
+      filename
+    );
+    await writer.appendRow({ u32: 0, i32: 0 });
+    await writer.appendRow({ u32: 2 ** 31 - 1, i32: 7 });
+    await writer.close();
+
+    const [rawU32, rawI32] = rawFooter(filename).row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+    expect([rawU32.min, rawU32.max]).to.deep.equal([null, null]);
+    expect(rawU32.min_value).to.not.equal(null);
+    expect(rawI32.min).to.not.equal(null);
+
+    const reader = await ParquetReader.openFile(filename);
+    const [u32, i32] = reader.metadata!.row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+    await reader.close();
+    expect([u32.min, u32.max]).to.deep.equal([0, 2 ** 31 - 1]);
+    expect([i32.min, i32.max]).to.deep.equal([0, 7]);
+  });
+
+  // ParquetReader ignores the logical type, so it reads the upper half back as the signed value with the same bits
+  it('writes the upper half of unsigned 32/64-bit INTEGER values', async function () {
+    const schema = new ParquetSchema({
+      u32: { type: 'INT32', logicalType: int(32, false) },
+      u64: { type: 'INT64', logicalType: int(64, false) },
+    });
+    const readBack = async (rows: ParquetRecord[], filename: string) => {
+      const writer = await ParquetWriter.openFile(schema, filename);
+      for (const row of rows) await writer.appendRow(row);
+      await writer.close();
+      const reader = await ParquetReader.openFile(filename);
+      const cursor = reader.getCursor();
+      const result = [];
+      let row;
+      while ((row = await cursor.next())) result.push(row);
+      const statistics = reader.metadata!.row_groups[0].columns.map((c) => c.meta_data!.statistics!);
+      await reader.close();
+      return { rows: result, statistics };
+    };
+
+    const first = await readBack(
+      [
+        { u32: 1, u64: 1n },
+        { u32: 2 ** 32 - 1, u64: 2n ** 64n - 1n },
+      ],
+      'logical-type-unsigned-1.parquet'
+    );
+    expect(first.rows).to.deep.equal([
+      { u32: 1, u64: 1n },
+      { u32: -1, u64: -1n },
+    ]);
+
+    // min and max in unsigned order, stored with the same bits as the values
+    const [u32, u64] = first.statistics;
+    expect([u32.min_value, u32.max_value]).to.deep.equal([1, -1]);
+    expect([u64.min_value, u64.max_value]).to.deep.equal([1n, -1n]);
+
+    // the deprecated min/max use signed order, so unsigned columns leave them out
+    for (const column of rawFooter('logical-type-unsigned-1.parquet').row_groups[0].columns) {
+      expect(column.meta_data!.statistics!.min_value, 'min_value').to.not.equal(null);
+      expect(column.meta_data!.statistics!.min, 'min').to.equal(null);
+      expect(column.meta_data!.statistics!.max, 'max').to.equal(null);
+    }
+
+    // the signed values read back are accepted and write the same bits again
+    const second = await readBack(first.rows, 'logical-type-unsigned-2.parquet');
+    expect(second.rows).to.deep.equal(first.rows);
+  });
+
+  it('rejects INT32/INT64 DECIMAL values with more digits than the precision', async function () {
+    await rejects(
+      { type: 'INT32', logicalType: decimal(5, 2) },
+      123456,
+      'invalid value for DECIMAL(5, 2): 123456, has more than 5 digits'
+    );
+    await rejects(
+      { type: 'INT64', logicalType: decimal(12, 2) },
+      -1000000000000n,
+      'invalid value for DECIMAL(12, 2): -1000000000000, has more than 12 digits'
+    );
+    await rejects(
+      { type: 'INT32', logicalType: decimal(5, 2) },
+      123.45,
+      'invalid value for DECIMAL(5, 2): 123.45, expected an unscaled integer'
+    );
+  });
+
+  it('takes only nulls for UNKNOWN', async function () {
+    const unknown = new LogicalType({ UNKNOWN: new NullType() });
+    await rejects(
+      { type: 'INT32', optional: true, logicalType: unknown },
+      42,
+      'invalid value for UNKNOWN: 42, the column is always null'
+    );
+    await write({ type: 'INT32', optional: true, logicalType: unknown }, undefined);
+  });
+
+  it('checks DECIMAL bytes on BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY against the precision', async function () {
+    const fixed: FieldDefinition = { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 2, logicalType: decimal(4, 0) };
+    await rejects(
+      fixed,
+      Buffer.from('7fff', 'hex'),
+      'invalid value for DECIMAL(4, 0): 7fff (32767), has more than 4 digits'
+    );
+    await rejects(
+      fixed,
+      Buffer.from('d8f0', 'hex'),
+      'invalid value for DECIMAL(4, 0): d8f0 (-10000), has more than 4 digits'
+    );
+    await rejects(
+      fixed,
+      1234,
+      'invalid value for DECIMAL(4, 0): 1234, expected the unscaled value as big-endian bytes'
+    );
+    await write(fixed, Buffer.from('270f', 'hex'));
+    await write({ type: 'BYTE_ARRAY', logicalType: decimal(4, 0) }, Buffer.from('d8f1', 'hex'));
+  });
+
+  it('checks DECIMAL bytes against the precision with the DECIMAL field type too', async function () {
+    await rejects(
+      { type: 'DECIMAL', typeLength: 2, precision: 4, scale: 2 },
+      Buffer.from('7fff', 'hex'),
+      'invalid value for DECIMAL(4, 2): 7fff (32767), has more than 4 digits'
+    );
+  });
+
+  it('finds unsigned values in the bloom filter as written and as read back', async function () {
+    const schema = new ParquetSchema({ u32: { type: 'INT32', logicalType: int(32, false) } });
+    const writer = await ParquetWriter.openFile(schema, 'logical-type-unsigned-bloom.parquet', {
+      bloomFilters: [{ column: 'u32' }],
+    });
+    await writer.appendRow({ u32: 2 ** 32 - 1 });
+    await writer.close();
+    const reader = await ParquetReader.openFile('logical-type-unsigned-bloom.parquet');
+    const [{ sbbf }] = (await reader.getBloomFiltersFor(['u32'])).u32;
+    expect(await sbbf.check(2 ** 32 - 1), 'as written').to.equal(true);
+    expect(await sbbf.check(-1), 'as read back').to.equal(true);
+    await reader.close();
+  });
+
+  it('rejects values that are not integers on INT32/INT64', async function () {
+    const timestamp = new LogicalType({
+      TIMESTAMP: new TimestampType({ isAdjustedToUTC: true, unit: MICROS }),
+    });
+    await rejects(
+      { type: 'INT64', logicalType: timestamp },
+      new Date(1000),
+      'invalid value for TIMESTAMP: ' + new Date(1000) + ', expected an integer'
+    );
+    await rejects(
+      { type: 'INT32', logicalType: int(32, true) },
+      1.5,
+      'invalid value for INT32: 1.5, expected an integer'
+    );
+    await rejects({ type: 'INT32', logicalType: int(8, true) }, '', 'invalid value for INT8: , expected an integer');
+  });
+
+  it('accepts integers given as strings, and writes them as numbers', async function () {
+    await write({ type: 'INT32', logicalType: int(8, true) }, '-5');
+    await write({ type: 'INT64', logicalType: int(64, false) }, '18446744073709551615');
+  });
+
+  it('accepts INT32/INT64 DECIMAL values within the precision', async function () {
+    await write({ type: 'INT32', logicalType: decimal(5, 2) }, -99999);
+    await write({ type: 'INT64', logicalType: decimal(12, 2) }, 999999999999n);
+  });
+});
+
+describe('Logical types round trip', function () {
+  // Reading a file and writing the rows again must not change them
+  it('writes the rows it read back unchanged', async function () {
+    const schema = new ParquetSchema({
+      ts_micros: { type: 'INT64', logicalType: timestamp(true, MICROS) },
+      dec32: { type: 'INT32', logicalType: new LogicalType({ DECIMAL: new DecimalType({ precision: 5, scale: 2 }) }) },
+      dec64: { type: 'INT64', logicalType: new LogicalType({ DECIMAL: new DecimalType({ precision: 5, scale: 2 }) }) },
+    });
+    const original = { ts_micros: 1700000000123456n, dec32: 12345, dec64: 12345n };
+
+    const readBack = async (record: ParquetRecord, filename: string) => {
+      const writer = await ParquetWriter.openFile(schema, filename);
+      await writer.appendRow(record);
+      await writer.close();
+      const reader = await ParquetReader.openFile(filename);
+      const result = await reader.getCursor().next();
+      await reader.close();
+      return result;
+    };
+
+    const first = await readBack(original, 'logical-types-round-trip-1.parquet');
+    const second = await readBack(first, 'logical-types-round-trip-2.parquet');
+    expect(first).to.deep.equal(original);
+    expect(second).to.deep.equal(original);
+  });
+});

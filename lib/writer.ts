@@ -391,10 +391,12 @@ function encodeValues(type: string, encoding: ParquetCodec, values: number[], op
 
 /**
  * A value as the column stores it, through the same conversion as the data in shredRecord: a string as its UTF-8
- * bytes, a Date as a number of the column's unit, a TIME object as its integer
+ * bytes, a Date as a number of the column's unit, a TIME object as its integer, an unsigned value as the signed
+ * value with the same bits
  */
 function storedValue(value: unknown, column: ParquetField | Options): unknown {
-  return parquet_types.toPrimitive(column.originalType || column.primitiveType!, value, column);
+  const type = column.originalType || column.primitiveType;
+  return parquet_types.toPrimitive(type, parquet_types.toStoredLogicalTypeValue(column, value), column);
 }
 
 function encodeStatisticsValue(value: any, column: ParquetField | Options) {
@@ -415,8 +417,11 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   statistics.max_value =
     statistics.max_value === undefined ? null : encodeStatisticsValue(statistics.max_value, column);
 
-  statistics.max = statistics.max_value;
-  statistics.min = statistics.min_value;
+  // The deprecated min/max use signed order, so leave them out for unsigned integers, whose min/max are unsigned
+  if (!parquet_types.isUnsignedInteger(column)) {
+    statistics.max = statistics.max_value;
+    statistics.min = statistics.min_value;
+  }
 
   return new parquet_thrift.Statistics(statistics);
 }
@@ -427,12 +432,16 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
  * - BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY: unsigned byte-wise (STRING, ENUM, JSON, BSON, UUID); strings by their UTF-8
  *   bytes, as JavaScript would order them by UTF-16 code units, which puts U+E000 after U+10000
  * - DECIMAL stored as bytes: the signed number they encode (LogicalTypes.md)
+ * - unsigned integers: unsigned, although they are stored as the signed value with the same bits
  */
 function statisticsKey(value: unknown, column: ParquetField | Options): unknown {
   const stored = storedValue(value, column);
   if (column.primitiveType === 'BYTE_ARRAY' || column.primitiveType === 'FIXED_LEN_BYTE_ARRAY') {
     const isDecimal = column.logicalType?.DECIMAL || column.originalType === 'DECIMAL';
     return isDecimal ? parquet_types.decimalFromBytes(stored as Uint8Array) : stored;
+  }
+  if (parquet_types.isUnsignedInteger(column)) {
+    return BigInt.asUintN(column.primitiveType === 'INT32' ? 32 : 64, BigInt(stored as number | bigint));
   }
   return stored;
 }
@@ -501,6 +510,11 @@ async function encodePages(
     if (opts.bloomFilters && columnPath in opts.bloomFilters) {
       const splitBlockBloomFilter = opts.bloomFilters[columnPath];
       values.values!.forEach((v) => splitBlockBloomFilter.insert(v));
+      // Unsigned values are stored as the signed value with the same bits, which ParquetReader returns; also add
+      // them as written, so that checking either form finds them
+      if (parquet_types.isUnsignedInteger(field)) {
+        values.distinct_values!.forEach((v) => splitBlockBloomFilter.insert(v as number | bigint));
+      }
     }
 
     let statistics: parquet_thrift.Statistics = {};
