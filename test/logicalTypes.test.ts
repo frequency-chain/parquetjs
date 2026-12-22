@@ -269,8 +269,24 @@ describe('Statistics of logical type columns', function () {
       expect(Buffer.from(statistics.min_value).toString('hex'), name).to.equal('c3a9');
       expect(Buffer.from(statistics.max_value).toString('hex'), name).to.equal('f0908080');
       expect(Number(statistics.distinct_count), name).to.equal(3);
-      const columnIndex = column.meta_data!.columnIndex;
-      if (columnIndex) expect(Buffer.from(columnIndex.max_values[0]).toString('hex'), name).to.equal('f0908080');
+    }
+
+    // The column index is written next to the footer, so read it as ParquetReader does
+    const reader = await ParquetReader.openFile('logical-type-string-statistics.parquet');
+    try {
+      for (const name of ['string', 'utf8']) {
+        const columnIndex = await reader.envelopeReader!.readColumnIndex(name, 0, {});
+        expect(
+          columnIndex.min_values.map((v) => Buffer.from(v).toString('hex')),
+          name
+        ).to.deep.equal(['c3a9']);
+        expect(
+          columnIndex.max_values.map((v) => Buffer.from(v).toString('hex')),
+          name
+        ).to.deep.equal(['f0908080']);
+      }
+    } finally {
+      await reader.close();
     }
   });
 

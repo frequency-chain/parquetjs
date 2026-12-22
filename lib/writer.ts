@@ -443,20 +443,39 @@ function isGreater(a: unknown, b: unknown): boolean {
   return (a as any) > (b as any);
 }
 
-function compareStatistics<T>(
-  potential: T,
-  statistics: parquet_thrift.Statistics,
-  column: ParquetField | Options
-): { min_value?: T; max_value?: T } {
-  const result: { min_value?: T; max_value?: T } = {};
-  const key = statisticsKey(potential, column);
-  if (statistics.max_value !== undefined && isGreater(key, statisticsKey(statistics.max_value, column))) {
-    result.max_value = potential;
+/**
+ * Tracks the min and max of a column, as the values were given. The key of each extremum is converted once, when it
+ * is set, so that a large extremum isn't converted again for every value that is compared with it.
+ */
+class StatisticsRange {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  min_value?: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  max_value?: any;
+  private minKey?: unknown;
+  private maxKey?: unknown;
+  private empty = true;
+
+  constructor(private column: ParquetField | Options) {}
+
+  add(value: unknown) {
+    if (value === undefined) return;
+    const key = statisticsKey(value, this.column);
+    if (this.empty) {
+      this.empty = false;
+      this.min_value = this.max_value = value;
+      this.minKey = this.maxKey = key;
+      return;
+    }
+    if (isGreater(key, this.maxKey)) {
+      this.max_value = value;
+      this.maxKey = key;
+    }
+    if (isGreater(this.minKey, key)) {
+      this.min_value = value;
+      this.minKey = key;
+    }
   }
-  if (statistics.min_value !== undefined && isGreater(statisticsKey(statistics.min_value, column), key)) {
-    result.min_value = potential;
-  }
-  return result;
 }
 
 async function encodePages(
@@ -487,16 +506,10 @@ async function encodePages(
     let statistics: parquet_thrift.Statistics = {};
     if (field.statistics !== false) {
       statistics = {};
-      [...values.distinct_values!].forEach((v, i) => {
-        if (i === 0) {
-          statistics.max_value = v;
-          statistics.min_value = v;
-        } else {
-          const { min_value, max_value } = compareStatistics(v, statistics, field);
-          if (min_value !== undefined) statistics.min_value = min_value;
-          if (max_value !== undefined) statistics.max_value = max_value;
-        }
-      });
+      const range = new StatisticsRange(field);
+      values.distinct_values!.forEach((v) => range.add(v));
+      statistics.min_value = range.min_value;
+      statistics.max_value = range.max_value;
 
       statistics.null_count = new Int64(values.dlevels!.length - values.values!.length);
       statistics.distinct_count = new Int64(values.distinct_values!.size);
@@ -693,6 +706,7 @@ async function encodeColumnChunk(
 
   /* prepare statistics */
   const statistics: parquet_thrift.Statistics = {};
+  const range = new StatisticsRange(opts.column);
   const distinct_values = new Set();
   statistics.null_count = new Int64(0);
   statistics.distinct_count = new Int64(0);
@@ -702,19 +716,8 @@ async function encodeColumnChunk(
     const page = pages[i];
 
     if (opts.column.statistics !== false) {
-      if (i === 0) {
-        statistics.max_value = page.statistics.max_value;
-        statistics.min_value = page.statistics.min_value;
-      } else {
-        if (page.statistics.min_value !== undefined) {
-          const { min_value } = compareStatistics(page.statistics.min_value, statistics, opts.column);
-          if (min_value !== undefined) statistics.min_value = min_value;
-        }
-        if (page.statistics.max_value !== undefined) {
-          const { max_value } = compareStatistics(page.statistics.max_value, statistics, opts.column);
-          if (max_value !== undefined) statistics.max_value = max_value;
-        }
-      }
+      range.add(page.statistics.min_value);
+      range.add(page.statistics.max_value);
       statistics.null_count.setValue(statistics.null_count.valueOf() + (page.statistics.null_count?.valueOf() || 0));
       page.distinct_values.forEach((value: unknown) => distinct_values.add(value));
 
@@ -737,6 +740,8 @@ async function encodeColumnChunk(
   }
 
   if (opts.column.statistics !== false) {
+    statistics.min_value = range.min_value;
+    statistics.max_value = range.max_value;
     statistics.distinct_count = new Int64(distinct_values.size);
     metadata.statistics = encodeStatistics(statistics, opts.column);
     if (opts.pageIndex !== false) {
