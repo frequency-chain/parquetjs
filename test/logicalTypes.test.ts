@@ -1003,6 +1003,24 @@ describe('Logical type values', function () {
     await rejects({ type: 'INT32', logicalType: int(8, true) }, '', 'invalid value for INT8: , expected an integer');
   });
 
+  it('writes numbers on INT64 with a logical type through the RLE encoding', async function () {
+    const schema = new ParquetSchema({
+      signed: { type: 'INT64', encoding: 'RLE', typeLength: 3, logicalType: int(64, true) },
+      unsigned: { type: 'INT64', encoding: 'RLE', typeLength: 3, logicalType: int(64, false) },
+    });
+    const filename = 'logical-type-rle.parquet';
+    const writer = await ParquetWriter.openFile(schema, filename);
+    await writer.appendRow({ signed: 1, unsigned: 2 });
+    await writer.appendRow({ signed: 3, unsigned: 4 });
+    await writer.close();
+
+    const reader = await ParquetReader.openFile(filename);
+    const cursor = reader.getCursor();
+    expect(await cursor.next()).to.deep.equal({ signed: 1, unsigned: 2 });
+    expect(await cursor.next()).to.deep.equal({ signed: 3, unsigned: 4 });
+    await reader.close();
+  });
+
   it('accepts integers given as strings, and writes them as numbers', async function () {
     await write({ type: 'INT32', logicalType: int(8, true) }, '-5');
     await write({ type: 'INT64', logicalType: int(64, false) }, '18446744073709551615');

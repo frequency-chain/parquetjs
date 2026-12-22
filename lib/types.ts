@@ -176,6 +176,8 @@ export function checkLogicalTypeValue(field: ParquetField, value: unknown): unkn
     throw new Error(`invalid value for ${label}: ${value}${detail}`);
   }
   const ordered = INTEGER && !INTEGER.isSigned ? BigInt.asUintN(INTEGER.bitWidth, integer) : integer;
+  // A number that keeps its value stays a number, as codecs such as RLE only take numbers on INT64 too
+  if (typeof value === 'number' && BigInt(value) === ordered) return value;
   return primitiveBits === 32 ? Number(ordered) : ordered;
 }
 
@@ -183,6 +185,15 @@ export function checkLogicalTypeValue(field: ParquetField, value: unknown): unkn
 export function toStoredLogicalTypeValue(field: ParquetField | Options, value: unknown): unknown {
   const bitWidth = unsignedBitWidth(field);
   if (!bitWidth) return value;
+  // A number below the signed maximum has the same bits as signed and unsigned, so it can stay a number
+  if (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= (bitWidth === 32 ? 2 ** 31 - 1 : Number.MAX_SAFE_INTEGER)
+  ) {
+    return value;
+  }
   const signed = BigInt.asIntN(bitWidth, BigInt(value as bigint | number | string));
   return bitWidth === 32 ? Number(signed) : signed;
 }
