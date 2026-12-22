@@ -663,6 +663,64 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     },
     'invalid logical type VARIANT for Column: col, must contain a BYTE_ARRAY field named value, required unless',
   ],
+  [
+    'VARIANT with a STRING logical type on metadata',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: {
+        metadata: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ STRING: new StringType() }) },
+        value: { type: 'BYTE_ARRAY' },
+      },
+    },
+    'invalid logical type VARIANT for Column: col, must contain a required BYTE_ARRAY field named metadata',
+  ],
+  [
+    'VARIANT with a JSON logical type on value',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: {
+        metadata: { type: 'BYTE_ARRAY' },
+        value: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ JSON: new JsonType() }) },
+      },
+    },
+    'invalid logical type VARIANT for Column: col, must contain a BYTE_ARRAY field named value, required unless',
+  ],
+  [
+    'VARIANT with a required value next to typed_value',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: {
+        metadata: { type: 'BYTE_ARRAY' },
+        value: { type: 'BYTE_ARRAY' },
+        typed_value: { type: 'INT64', optional: true },
+      },
+    },
+    'invalid logical type VARIANT for Column: col, must contain a BYTE_ARRAY field named value, required unless',
+  ],
+  [
+    'VARIANT with a repeated typed_value',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: {
+        metadata: { type: 'BYTE_ARRAY' },
+        value: { type: 'BYTE_ARRAY', optional: true },
+        typed_value: { type: 'INT64', repeated: true },
+      },
+    },
+    'invalid logical type VARIANT for Column: col, the typed_value field must be optional',
+  ],
+  [
+    'VARIANT with a required typed_value',
+    {
+      logicalType: new LogicalType({ VARIANT: new VariantType() }),
+      fields: {
+        metadata: { type: 'BYTE_ARRAY' },
+        value: { type: 'BYTE_ARRAY', optional: true },
+        typed_value: { type: 'INT64' },
+      },
+    },
+    'invalid logical type VARIANT for Column: col, the typed_value field must be optional',
+  ],
 ];
 
 describe('Logical type validation', function () {

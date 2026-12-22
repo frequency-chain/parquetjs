@@ -425,17 +425,19 @@ function errorForGroupStructure(name: string, field: ParquetField): string | und
 
   if (name === 'VARIANT') {
     const { metadata, value, typed_value } = field.fields ?? {};
-    // Plain binary: the metadata and value components are not strings
-    if (metadata?.primitiveType !== 'BYTE_ARRAY' || metadata.originalType || metadata.repetitionType !== 'REQUIRED') {
+    // Plain binary: the metadata and value components are Variant-encoded bytes, not strings or JSON
+    const isPlainBinary = (child?: ParquetField) =>
+      child?.primitiveType === 'BYTE_ARRAY' && !child.originalType && !child.logicalType;
+    if (!isPlainBinary(metadata) || metadata.repetitionType !== 'REQUIRED') {
       return 'must contain a required BYTE_ARRAY field named metadata';
     }
-    const valueRepetitions = typed_value ? ['REQUIRED', 'OPTIONAL'] : ['REQUIRED'];
-    if (
-      value?.primitiveType !== 'BYTE_ARRAY' ||
-      value.originalType ||
-      !valueRepetitions.includes(value.repetitionType)
-    ) {
-      return 'must contain a BYTE_ARRAY field named value, required unless the group also has a typed_value field';
+    // A shredded Variant (VariantShredding.md) has an optional value next to an optional typed_value
+    const valueRepetition = typed_value ? 'OPTIONAL' : 'REQUIRED';
+    if (!isPlainBinary(value) || value.repetitionType !== valueRepetition) {
+      return 'must contain a BYTE_ARRAY field named value, required unless the group also has a typed_value field, then optional';
+    }
+    if (typed_value && typed_value.repetitionType !== 'OPTIONAL') {
+      return 'the typed_value field must be optional';
     }
     return undefined;
   }
