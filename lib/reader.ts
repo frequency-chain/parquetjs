@@ -84,7 +84,8 @@ class ParquetCursor {
    * of the file was reached
    */
   async next() {
-    if (this.cursorIndex >= this.rowGroup.length) {
+    // keep loading row groups until one has rows: a row group can be empty
+    while (this.cursorIndex >= this.rowGroup.length) {
       if (this.rowGroupIndex >= this.metadata.row_groups.length) {
         return null;
       }
