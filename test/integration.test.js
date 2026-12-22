@@ -567,7 +567,7 @@ describe('Parquet', function () {
       no_scale_column: { type: 'DECIMAL', precision: 10 },
       scale_64_column: { type: 'DECIMAL', precision: 10, scale: 2 },
       scale_32_column: { type: 'DECIMAL', precision: 8, scale: 2 },
-      fixed_length_column: { type: 'DECIMAL', typeLength: 4, precision: 20, scale: 2 },
+      fixed_length_column: { type: 'DECIMAL', typeLength: 4, precision: 9, scale: 2 },
       non_fixed_length_column: { type: 'DECIMAL', precision: 20, scale: 2 },
     });
 

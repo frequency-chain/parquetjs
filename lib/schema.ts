@@ -192,6 +192,16 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       // Default scale to 0 per https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#decimal
       if (typeof opts.scale === 'undefined') opts.scale = 0;
       fieldErrors = fieldErrors.concat(errorsForDecimalOpts('DECIMAL', typeDef.primitiveType, opts, nameWithPath));
+      // With a DECIMAL logical type, errorsForLogicalType checks this
+      if (
+        !opts.logicalType?.DECIMAL &&
+        opts.precision !== undefined &&
+        opts.precision > maxDecimalPrecision(typeDef.primitiveType, opts.typeLength)
+      ) {
+        fieldErrors.push(
+          `invalid schema for type: DECIMAL, for Column: ${nameWithPath}, precision ${opts.precision} is too large for primitive type ${typeDef.primitiveType}`
+        );
+      }
     }
 
     /* add to schema */
@@ -405,7 +415,11 @@ function errorsForLogicalType(
     );
   }
   // errorsForDecimalOpts already rejects a precision over 18 on INT64
-  if (decimal && field.primitiveType !== 'INT64' && decimal.precision > maxDecimalPrecision(field)) {
+  if (
+    decimal &&
+    field.primitiveType !== 'INT64' &&
+    decimal.precision > maxDecimalPrecision(field.primitiveType, field.typeLength)
+  ) {
     errors.push(`${prefix}, precision ${decimal.precision} is too large for primitive type ${field.primitiveType}`);
   }
 
@@ -470,8 +484,8 @@ function errorForGroupStructure(name: string, field: ParquetField): string | und
 }
 
 /** Largest DECIMAL precision a primitive type can hold, following parquet-rs */
-function maxDecimalPrecision(field: ParquetField): number {
-  switch (field.primitiveType) {
+function maxDecimalPrecision(primitiveType: string | undefined, typeLength: number | undefined): number {
+  switch (primitiveType) {
     case 'INT32':
       return 9;
     case 'INT64':
@@ -479,7 +493,7 @@ function maxDecimalPrecision(field: ParquetField): number {
     case 'FIXED_LEN_BYTE_ARRAY':
       // log10(2^(8n-1) - 1), computed from the exponent so that wide fields don't overflow to Infinity
       // A missing typeLength is already reported for the field
-      return field.typeLength ? Math.floor((8 * field.typeLength - 1) * Math.log10(2)) : Infinity;
+      return typeLength ? Math.floor((8 * typeLength - 1) * Math.log10(2)) : Infinity;
     default:
       return Infinity;
   }
