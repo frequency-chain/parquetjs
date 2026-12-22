@@ -115,8 +115,14 @@ function checkFixedLength(label: string, typeLength: number, value: unknown) {
 
 /** A TIME takes { value, unit, isAdjustedToUTC }, with the unit of the field */
 function checkTimeValue(unit: string, value: unknown) {
-  const time = value as { value?: unknown; unit?: unknown } | null;
-  if (typeof time !== 'object' || time === null || time.unit !== unit || toInteger(time.value) === undefined) {
+  const time = value as { value?: unknown; unit?: unknown; isAdjustedToUTC?: unknown } | null;
+  if (
+    typeof time !== 'object' ||
+    time === null ||
+    time.unit !== unit ||
+    typeof time.isAdjustedToUTC !== 'boolean' ||
+    toInteger(time.value) === undefined
+  ) {
     throw new Error(
       `invalid value for TIME(${unit}): ${JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v))}, ` +
         `expected { value: <integer>, unit: '${unit}', isAdjustedToUTC: <boolean> }`

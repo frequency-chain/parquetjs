@@ -1020,6 +1020,7 @@ describe('Logical type values', function () {
       'invalid value for TIME(MILLIS): {"value":5,"unit":"MICROS","isAdjustedToUTC":true}, expected { value: <integer>, unit: \'MILLIS\''
     );
     expect(await append(time('MILLIS'), 5)).to.include('invalid value for TIME(MILLIS): 5');
+    expect(await append(time('MILLIS'), { value: 5, unit: 'MILLIS' })).to.include('invalid value for TIME(MILLIS)');
     expect(await append(time('MICROS'), { value: 5n, unit: 'MICROS', isAdjustedToUTC: true })).to.equal('');
   });
 
