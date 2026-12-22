@@ -129,6 +129,7 @@ var schema = new parquet.ParquetSchema({
 - Values are given as the primitive type stores them: `INT64` + `TIMESTAMP(MICROS)` takes the microseconds, and `INT32`/`INT64` + `DECIMAL` takes the unscaled integer. This differs from `type: 'TIMESTAMP_MICROS'` (takes a `Date`) and `type: 'DECIMAL'` (takes the decimal number). `TIME` is the exception: it takes `{ value, unit, isAdjustedToUTC }`, as `createTimeField` builds it.
 - A `DECIMAL` logical type fills in the field's `precision` and `scale` when the field leaves them out.
 - The converted type comes from the field type only (`type: 'TIMESTAMP_MICROS'`), not from the logical type.
+- Statistics are computed from the stored values, in the order of the column's type: strings by their UTF-8 bytes, `DECIMAL` on `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY` by the signed value they encode. `FLOAT16`, `GEOMETRY` and `GEOGRAPHY` columns are written without statistics, even with `statistics: true`: `FLOAT16` would be compared as bytes but readers order it numerically, and the other two have no sort order.
 - `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
 
 ### Helper Functions

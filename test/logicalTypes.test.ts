@@ -28,7 +28,7 @@ import {
   UUIDType,
   VariantType,
 } from '../gen-nodejs/parquet_types';
-import { FieldDefinition, ParquetRecord } from '../lib/declare';
+import { ParquetRecord } from '../lib/declare';
 import * as parquet_util from '../lib/util';
 
 const MILLIS = new TimeUnit({ MILLIS: new MilliSeconds() });
@@ -237,5 +237,144 @@ describe('Logical types in the file footer', function () {
     expect(row.decimal).to.equal(12345n);
     expect(row.int8).to.equal(-8);
     expect(row.uint64).to.equal(64n);
+  });
+});
+
+describe('Statistics of logical type columns', function () {
+  const decimal = (precision: number, scale: number) =>
+    new LogicalType({ DECIMAL: new DecimalType({ precision, scale }) });
+
+  // The footer as written, without the decoding ParquetReader applies to the statistics
+  const rawFooter = (filename: string) => {
+    const buffer = fs.readFileSync(filename);
+    const metadata = new FileMetaData();
+    parquet_util.decodeThrift(metadata, buffer, buffer.length - 8 - buffer.readUInt32LE(buffer.length - 8));
+    return metadata;
+  };
+
+  it('orders and writes string statistics as UTF-8 bytes', async function () {
+    // JavaScript orders U+10000 (a surrogate pair) before U+E000; UTF-8 bytes order it after
+    const values = ['\uE000', '\u{10000}', 'é', '\uE000'];
+    const schema = new ParquetSchema({
+      string: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ STRING: new StringType() }) },
+      utf8: { type: 'UTF8' },
+    });
+    const writer = await ParquetWriter.openFile(schema, 'logical-type-string-statistics.parquet');
+    for (const value of values) await writer.appendRow({ string: value, utf8: value });
+    await writer.close();
+
+    for (const column of rawFooter('logical-type-string-statistics.parquet').row_groups[0].columns) {
+      const statistics = column.meta_data!.statistics!;
+      const name = column.meta_data!.path_in_schema.join('.');
+      expect(Buffer.from(statistics.min_value).toString('hex'), name).to.equal('c3a9');
+      expect(Buffer.from(statistics.max_value).toString('hex'), name).to.equal('f0908080');
+      expect(Number(statistics.distinct_count), name).to.equal(3);
+      const columnIndex = column.meta_data!.columnIndex;
+      if (columnIndex) expect(Buffer.from(columnIndex.max_values[0]).toString('hex'), name).to.equal('f0908080');
+    }
+  });
+
+  // Writes the rows and returns the hex min_value/max_value of each column, from the footer as written
+  const footerStatistics = async (schema: ParquetSchema, rows: ParquetRecord[], filename: string) => {
+    const writer = await ParquetWriter.openFile(schema, filename);
+    for (const row of rows) await writer.appendRow(row);
+    await writer.close();
+    return Object.fromEntries(
+      rawFooter(filename).row_groups[0].columns.map((column) => {
+        const statistics = column.meta_data!.statistics;
+        const hex = (value: Buffer | null | undefined) => (value ? Buffer.from(value).toString('hex') : value);
+        return [
+          column.meta_data!.path_in_schema.join('.'),
+          statistics ? [hex(statistics.min_value), hex(statistics.max_value)] : undefined,
+        ];
+      })
+    );
+  };
+
+  it('orders DECIMAL statistics on BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY by the signed value', async function () {
+    const schema = new ParquetSchema({
+      fixed: { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 2, logicalType: decimal(4, 2) },
+      bytes: { type: 'BYTE_ARRAY', logicalType: decimal(4, 2) },
+    });
+    // -0.01, 0.01, 1.27 and 2.56; as unsigned bytes ffff and ff would be the largest, and 7f larger than 0100
+    const rows = [
+      { fixed: Buffer.from('ffff', 'hex'), bytes: Buffer.from('ff', 'hex') },
+      { fixed: Buffer.from('0001', 'hex'), bytes: Buffer.from('01', 'hex') },
+      { fixed: Buffer.from('007f', 'hex'), bytes: Buffer.from('7f', 'hex') },
+      { fixed: Buffer.from('0100', 'hex'), bytes: Buffer.from('0100', 'hex') },
+    ];
+    expect(await footerStatistics(schema, rows, 'logical-type-decimal-statistics.parquet')).to.deep.equal({
+      fixed: ['ffff', '0100'],
+      bytes: ['ff', '0100'],
+    });
+  });
+
+  it('compares numbers given as strings with the other numbers of a column', async function () {
+    const schema = new ParquetSchema({ int64: { type: 'INT64' }, double: { type: 'DOUBLE' } });
+    const rows = [
+      { int64: 10, double: 10 },
+      { int64: '5', double: '5.5' },
+      { int64: 20, double: 20 },
+    ];
+    expect(await footerStatistics(schema, rows, 'logical-type-mixed-statistics.parquet')).to.deep.equal({
+      int64: ['0500000000000000', '1400000000000000'],
+      double: ['0000000000001640', '0000000000003440'],
+    });
+  });
+
+  it('writes no statistics for GEOMETRY and GEOGRAPHY, which have no sort order', async function () {
+    const schema = new ParquetSchema({
+      geometry: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ GEOMETRY: new GeometryType() }) },
+      geography: { type: 'BYTE_ARRAY', logicalType: new LogicalType({ GEOGRAPHY: new GeographyType() }) },
+    });
+    const rows = [{ geometry: Buffer.from('01', 'hex'), geography: Buffer.from('02', 'hex') }];
+    expect(await footerStatistics(schema, rows, 'logical-type-geo-statistics.parquet')).to.deep.equal({
+      geometry: undefined,
+      geography: undefined,
+    });
+  });
+
+  it('writes no statistics for FLOAT16, which readers order numerically', async function () {
+    const schema = new ParquetSchema({
+      float16: {
+        type: 'FIXED_LEN_BYTE_ARRAY',
+        typeLength: 2,
+        logicalType: new LogicalType({ FLOAT16: new Float16Type() }),
+      },
+      uuid: { type: 'FIXED_LEN_BYTE_ARRAY', typeLength: 16, logicalType: new LogicalType({ UUID: new UUIDType() }) },
+    });
+    const rows = [{ float16: Buffer.from([0x00, 0x3c]), uuid: Buffer.alloc(16, 0xab) }];
+    const statistics = await footerStatistics(schema, rows, 'logical-type-float16-statistics.parquet');
+    expect(statistics.float16).to.equal(undefined);
+    expect(statistics.uuid).to.not.equal(undefined);
+  });
+
+  it('computes statistics from the stored values', async function () {
+    const time = (unit: TimeUnit) => new LogicalType({ TIME: new TimeType({ isAdjustedToUTC: true, unit }) });
+    const schema = new ParquetSchema({
+      int64: { type: 'INT64' },
+      timestamp: { type: 'TIMESTAMP_MICROS' },
+      millis: { type: 'INT32', logicalType: time(MILLIS) },
+      nanos: { type: 'INT64', logicalType: time(NANOS) },
+      decimal: { type: 'DECIMAL', typeLength: 2, precision: 4, scale: 2 },
+    });
+    const timeValue = (value: number, unit: string) => ({ value: BigInt(value), unit, isAdjustedToUTC: true });
+    const rows = [500, 100, 900].map((v, i) => ({
+      // as text '10' < '100' < '9'
+      int64: ['9', '10', '100'][i],
+      // a Date of 1 ms is 1000 microseconds, more than 900
+      timestamp: i === 0 ? new Date(1) : BigInt(v),
+      millis: timeValue(v, 'MILLIS'),
+      nanos: timeValue(v, 'NANOS'),
+      // -0.01, 0.01 and 0.02
+      decimal: Buffer.from(['ffff', '0001', '0002'][i], 'hex'),
+    }));
+    expect(await footerStatistics(schema, rows, 'logical-type-stored-statistics.parquet')).to.deep.equal({
+      int64: ['0900000000000000', '6400000000000000'],
+      timestamp: ['6400000000000000', 'e803000000000000'],
+      millis: ['64000000', '84030000'],
+      nanos: ['6400000000000000', '8403000000000000'],
+      decimal: ['ffff', '0002'],
+    });
   });
 });

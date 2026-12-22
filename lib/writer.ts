@@ -389,13 +389,19 @@ function encodeValues(type: string, encoding: ParquetCodec, values: number[], op
   return parquet_codec[encoding].encodeValues(type, values, opts);
 }
 
+/**
+ * A value as the column stores it, through the same conversion as the data in shredRecord: a string as its UTF-8
+ * bytes, a Date as a number of the column's unit, a TIME object as its integer
+ */
+function storedValue(value: unknown, column: ParquetField | Options): unknown {
+  return parquet_types.toPrimitive(column.originalType || column.primitiveType!, value, column);
+}
+
 function encodeStatisticsValue(value: any, column: ParquetField | Options) {
   if (value === undefined) {
     return Buffer.alloc(0);
   }
-  if (column.originalType) {
-    value = parquet_types.toPrimitive(column.originalType, value, column);
-  }
+  value = storedValue(value, column);
   if (column.primitiveType !== 'BYTE_ARRAY') {
     value = encodeValues(column.primitiveType!, 'PLAIN', [value], column);
   }
@@ -415,44 +421,42 @@ function encodeStatistics(statistics: parquet_thrift.Statistics, column: Parquet
   return new parquet_thrift.Statistics(statistics);
 }
 
-function compareStatisticsBuffer<T extends Uint8Array>(
+/**
+ * The key a column's min and max are ordered by: the stored value, in the order of the column's type, so that
+ * values given in different forms ('10' and 9, a Date and microseconds, TIME objects) compare by what is written.
+ * - BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY: unsigned byte-wise (STRING, ENUM, JSON, BSON, UUID); strings by their UTF-8
+ *   bytes, as JavaScript would order them by UTF-16 code units, which puts U+E000 after U+10000
+ * - DECIMAL stored as bytes: the signed number they encode (LogicalTypes.md)
+ */
+function statisticsKey(value: unknown, column: ParquetField | Options): unknown {
+  const stored = storedValue(value, column);
+  if (column.primitiveType === 'BYTE_ARRAY' || column.primitiveType === 'FIXED_LEN_BYTE_ARRAY') {
+    const isDecimal = column.logicalType?.DECIMAL || column.originalType === 'DECIMAL';
+    return isDecimal ? parquet_types.decimalFromBytes(stored as Uint8Array) : stored;
+  }
+  return stored;
+}
+
+function isGreater(a: unknown, b: unknown): boolean {
+  if (parquet_types.isUint8Array(a) && parquet_types.isUint8Array(b)) return Buffer.compare(a, b) === 1;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (a as any) > (b as any);
+}
+
+function compareStatistics<T>(
   potential: T,
-  statistics: parquet_thrift.Statistics
+  statistics: parquet_thrift.Statistics,
+  column: ParquetField | Options
 ): { min_value?: T; max_value?: T } {
   const result: { min_value?: T; max_value?: T } = {};
-  // === 1 means the first value is greater
-  if (statistics.max_value !== undefined && Buffer.compare(potential, statistics.max_value) === 1) {
+  const key = statisticsKey(potential, column);
+  if (statistics.max_value !== undefined && isGreater(key, statisticsKey(statistics.max_value, column))) {
     result.max_value = potential;
   }
-  // Flip the order for min
-  if (statistics.min_value !== undefined && Buffer.compare(statistics.min_value, potential) === 1) {
+  if (statistics.min_value !== undefined && isGreater(statisticsKey(statistics.min_value, column), key)) {
     result.min_value = potential;
   }
   return result;
-}
-
-function compareStatisticsGtLt<T>(
-  potential: T,
-  statistics: parquet_thrift.Statistics
-): { min_value?: T; max_value?: T } {
-  const result: { min_value?: T; max_value?: T } = {};
-  // === 1 means the first value is greater
-  if (statistics.max_value !== undefined && potential > statistics.max_value) {
-    result.max_value = potential;
-  }
-  // Flip the order for min
-  if (statistics.min_value !== undefined && statistics.min_value > potential) {
-    result.min_value = potential;
-  }
-  return result;
-}
-
-function compareStatistics<T extends Uint8Array | number | string | bigint | boolean | Date>(
-  potential: T,
-  statistics: parquet_thrift.Statistics
-): { min_value?: T; max_value?: T } {
-  if (parquet_types.isUint8Array(potential)) return compareStatisticsBuffer(potential, statistics);
-  return compareStatisticsGtLt(potential, statistics);
 }
 
 async function encodePages(
@@ -488,7 +492,7 @@ async function encodePages(
           statistics.max_value = v;
           statistics.min_value = v;
         } else {
-          const { min_value, max_value } = compareStatistics(v, statistics);
+          const { min_value, max_value } = compareStatistics(v, statistics, field);
           if (min_value !== undefined) statistics.min_value = min_value;
           if (max_value !== undefined) statistics.max_value = max_value;
         }
@@ -703,11 +707,11 @@ async function encodeColumnChunk(
         statistics.min_value = page.statistics.min_value;
       } else {
         if (page.statistics.min_value !== undefined) {
-          const { min_value } = compareStatistics(page.statistics.min_value, statistics);
+          const { min_value } = compareStatistics(page.statistics.min_value, statistics, opts.column);
           if (min_value !== undefined) statistics.min_value = min_value;
         }
         if (page.statistics.max_value !== undefined) {
-          const { max_value } = compareStatistics(page.statistics.max_value, statistics);
+          const { max_value } = compareStatistics(page.statistics.max_value, statistics, opts.column);
           if (max_value !== undefined) statistics.max_value = max_value;
         }
       }
