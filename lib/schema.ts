@@ -178,6 +178,13 @@ function buildFields(schema: SchemaDefinition, rLevelParentMax?: number, dLevelP
       fieldErrors.push(`Unsupported compression method: ${opts.compression}, for Column: ${nameWithPath}`);
     }
 
+    // A DECIMAL with a typeLength is stored as FIXED_LEN_BYTE_ARRAY, so 0 would leave it no bytes
+    if (opts.type === 'DECIMAL' && opts.typeLength === 0) {
+      fieldErrors.push(
+        `invalid schema for type: DECIMAL, for Column: ${nameWithPath}, typeLength must be greater than 0`
+      );
+    }
+
     if (opts.type === 'FIXED_LEN_BYTE_ARRAY' && !opts.typeLength) {
       fieldErrors.push(`invalid schema for type: ${opts.type}, for Column: ${nameWithPath}, typeLength is required`);
     }

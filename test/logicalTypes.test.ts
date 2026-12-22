@@ -469,6 +469,11 @@ const INVALID_FIELDS: [string, FieldDefinition, string | RegExp][] = [
     'invalid schema for type: DECIMAL, for Column: col, precision 10 is too large for primitive type FIXED_LEN_BYTE_ARRAY',
   ],
   [
+    'legacy DECIMAL with a zero typeLength',
+    { type: 'DECIMAL', typeLength: 0, precision: 10, scale: 2 },
+    'invalid schema for type: DECIMAL, for Column: col, typeLength must be greater than 0',
+  ],
+  [
     'TIME(MILLIS) on INT64',
     { type: 'INT64', logicalType: new LogicalType({ TIME: new TimeType({ isAdjustedToUTC: true, unit: MILLIS }) }) },
     'invalid logical type TIME for Column: col, does not match type INT64',
