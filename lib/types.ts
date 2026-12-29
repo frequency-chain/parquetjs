@@ -2,6 +2,7 @@
 // Thanks to https://github.com/kbajalc/parquets for some of the code.
 import { PrimitiveType, OriginalType, ParquetType, FieldDefinition, ParquetField } from './declare';
 import { Options } from './codec/types';
+import type { LogicalType } from '../gen-nodejs/parquet_types';
 import type { Document as BsonDocument } from 'bson';
 // BSON uses top level awaits, so use require for now
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -56,30 +57,214 @@ export function getParquetTypeDataObject(
     }
   } else if (field?.logicalType?.TIME) {
     const unit = field.logicalType.TIME.unit;
-    if (unit.MILLIS) {
-      return {
-        originalType: 'TIME_MILLIS',
-        primitiveType: 'INT32',
-        toPrimitive: toPrimitive_TIME,
-      };
+    if (!unit.MILLIS && !unit.MICROS && !unit.NANOS) {
+      throw new Error('TIME type must have a valid unit (MILLIS, MICROS, NANOS).');
     }
-    if (unit.MICROS) {
-      return {
-        originalType: 'TIME_MICROS',
-        primitiveType: 'INT64',
-        toPrimitive: toPrimitive_TIME,
-      };
-    }
-    if (unit.NANOS) {
-      return {
-        primitiveType: 'INT64',
-        toPrimitive: toPrimitive_TIME,
-      };
-    }
-    throw new Error('TIME type must have a valid unit (MILLIS, MICROS, NANOS).');
+    return {
+      originalType: originalTypeFromLogicalType(field.logicalType),
+      primitiveType: unit.MILLIS ? 'INT32' : 'INT64',
+      toPrimitive: toPrimitive_TIME,
+    };
   } else {
     return PARQUET_LOGICAL_TYPE_DATA[type];
   }
+}
+
+/** Whether a field holds unsigned integers, which are ordered as unsigned rather than signed */
+export function isUnsignedInteger(field: ParquetField | Options): boolean {
+  if (field.originalType) return field.originalType.startsWith('UINT_');
+  return field.logicalType?.INTEGER?.isSigned === false;
+}
+
+/** Bit width of an unsigned 32/64-bit INTEGER logical type, whose upper half doesn't fit the signed primitive type */
+function unsignedBitWidth(field: ParquetField | Options): 32 | 64 | undefined {
+  const integer = field.logicalType?.INTEGER;
+  if (field.originalType || !integer || integer.isSigned) return undefined;
+  return integer.bitWidth === 32 || integer.bitWidth === 64 ? integer.bitWidth : undefined;
+}
+
+/** The signed number a DECIMAL stores in BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY: big-endian two's complement */
+export function decimalFromBytes(bytes: Uint8Array): bigint {
+  if (bytes.length === 0) return 0n;
+  return BigInt.asIntN(bytes.length * 8, BigInt('0x' + Buffer.from(bytes).toString('hex')));
+}
+
+/** A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes the unscaled value as bytes, which must fit the precision */
+function checkDecimalBytes(precision: number, scale: number, typeLength: number | undefined, value: unknown) {
+  const label = `DECIMAL(${precision}, ${scale})`;
+  if (!isUint8Array(value)) {
+    throw new Error(`invalid value for ${label}: ${value}, expected the unscaled value as big-endian bytes`);
+  }
+  const bytes = Buffer.from(value);
+  if (typeLength !== undefined) checkFixedLength(label, typeLength, bytes);
+  const unscaled = decimalFromBytes(bytes);
+  // The digit count avoids computing 10n ** precision, which is unbounded on BYTE_ARRAY
+  const digits = (unscaled < 0n ? -unscaled : unscaled).toString().length;
+  if (digits > precision) {
+    throw new Error(
+      `invalid value for ${label}: ${bytes.toString('hex')} (${unscaled}), has more than ${precision} digits`
+    );
+  }
+}
+
+function checkFixedLength(label: string, typeLength: number, value: unknown) {
+  if (!isUint8Array(value) || value.length !== typeLength) {
+    throw new Error(`invalid value for ${label}: ${value}, expected ${typeLength} bytes`);
+  }
+}
+
+/** A TIME takes { value, unit, isAdjustedToUTC }, with the unit of the field */
+function checkTimeValue(unit: string, value: unknown) {
+  const time = value as { value?: unknown; unit?: unknown; isAdjustedToUTC?: unknown } | null;
+  if (
+    typeof time !== 'object' ||
+    time === null ||
+    time.unit !== unit ||
+    typeof time.isAdjustedToUTC !== 'boolean' ||
+    toInteger(time.value) === undefined
+  ) {
+    throw new Error(
+      `invalid value for TIME(${unit}): ${JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v))}, ` +
+        `expected { value: <integer>, unit: '${unit}', isAdjustedToUTC: <boolean> }`
+    );
+  }
+}
+
+/** An integer given as a bigint, an integral number or an integer string; undefined for anything else */
+function toInteger(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isInteger(value) ? BigInt(value) : undefined;
+  if (typeof value === 'string' && value.trim() !== '') {
+    try {
+      return BigInt(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A field typed by a logical type but not by a field type takes its values as the primitive type stores them.
+ * On INT32/INT64 that is an integer (days, milliseconds, an unscaled decimal, ...), so a Date or 1.5 is rejected,
+ * and the integer must fit the logical type: "Implementations must not write values that are larger than the
+ * annotation allows" (LogicalTypes.md). Returns the value to compare for statistics, as a number for INT32 and a
+ * bigint for INT64: unsigned values as unsigned, which is their sort order.
+ * TIME takes { value, unit, isAdjustedToUTC } objects (see createTimeField). UNKNOWN takes no
+ * values at all. A DECIMAL on BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY takes bytes, checked against the precision, also
+ * with `type: 'DECIMAL'`.
+ */
+export function checkLogicalTypeValue(field: ParquetField, value: unknown): unknown {
+  const logicalType = field.logicalType;
+  // DECIMAL bytes, with the field type or only the logical type: both annotate the precision
+  if (
+    (logicalType?.DECIMAL || field.originalType === 'DECIMAL') &&
+    (field.primitiveType === 'BYTE_ARRAY' || field.primitiveType === 'FIXED_LEN_BYTE_ARRAY')
+  ) {
+    checkDecimalBytes(
+      field.precision!,
+      field.scale ?? 0,
+      field.primitiveType === 'FIXED_LEN_BYTE_ARRAY' ? field.typeLength : undefined,
+      value
+    );
+    return value;
+  }
+  if (logicalType?.TIME) {
+    const unit = (['MILLIS', 'MICROS', 'NANOS'] as const).find((key) => logicalType.TIME!.unit[key]);
+    if (unit) checkTimeValue(unit, value);
+    return value;
+  }
+  if (field.primitiveType === 'FIXED_LEN_BYTE_ARRAY' && (logicalType?.UUID || logicalType?.FLOAT16)) {
+    checkFixedLength(logicalType.UUID ? 'UUID' : 'FLOAT16', logicalType.UUID ? 16 : 2, value);
+    return value;
+  }
+  if (!logicalType || field.originalType) return value;
+  if (logicalType.UNKNOWN) {
+    // "The UNKNOWN type can be used to annotate a column that is always null"
+    throw new Error(`invalid value for UNKNOWN: ${value}, the column is always null`);
+  }
+  if (field.primitiveType !== 'INT32' && field.primitiveType !== 'INT64') return value;
+
+  const { INTEGER, DECIMAL } = logicalType;
+  const primitiveBits = field.primitiveType === 'INT32' ? 32 : 64;
+  let label = Object.keys(logicalType).find((key) => logicalType[key as keyof LogicalType] != null) ?? '';
+  let min = -(2n ** BigInt(primitiveBits - 1));
+  let max = 2n ** BigInt(primitiveBits - 1) - 1n;
+  if (INTEGER) {
+    const bitWidth = BigInt(INTEGER.bitWidth);
+    label = `${INTEGER.isSigned ? 'INT' : 'UINT'}${INTEGER.bitWidth}`;
+    if (INTEGER.isSigned) {
+      min = -(2n ** (bitWidth - 1n));
+      max = 2n ** (bitWidth - 1n) - 1n;
+    } else {
+      // Unsigned 32/64-bit values also accept the signed value with the same bits, how ParquetReader reads them
+      min = bitWidth >= 32n ? -(2n ** (bitWidth - 1n)) : 0n;
+      max = 2n ** bitWidth - 1n;
+    }
+  } else if (DECIMAL) {
+    label = `DECIMAL(${DECIMAL.precision}, ${DECIMAL.scale})`;
+    max = 10n ** BigInt(DECIMAL.precision) - 1n;
+    min = -max;
+  }
+
+  const integer = toInteger(value);
+  if (integer === undefined) {
+    throw new Error(`invalid value for ${label}: ${value}, expected ${DECIMAL ? 'an unscaled integer' : 'an integer'}`);
+  }
+  if (integer < min || integer > max) {
+    const detail = DECIMAL ? `, has more than ${DECIMAL.precision} digits` : '';
+    throw new Error(`invalid value for ${label}: ${value}${detail}`);
+  }
+  const ordered = INTEGER && !INTEGER.isSigned ? BigInt.asUintN(INTEGER.bitWidth, integer) : integer;
+  // A number that keeps its value stays a number, as codecs such as RLE only take numbers on INT64 too
+  if (typeof value === 'number' && BigInt(value) === ordered) return value;
+  return primitiveBits === 32 ? Number(ordered) : ordered;
+}
+
+/** The value as the primitive type stores it: unsigned 32/64-bit values as the signed value with the same bits */
+export function toStoredLogicalTypeValue(field: ParquetField | Options, value: unknown): unknown {
+  const bitWidth = unsignedBitWidth(field);
+  if (!bitWidth) return value;
+  // A number below the signed maximum has the same bits as signed and unsigned, so it can stay a number
+  if (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= (bitWidth === 32 ? 2 ** 31 - 1 : Number.MAX_SAFE_INTEGER)
+  ) {
+    return value;
+  }
+  const signed = BigInt.asIntN(bitWidth, BigInt(value as bigint | number | string));
+  return bitWidth === 32 ? Number(signed) : signed;
+}
+
+/**
+ * Legacy converted type matching a logical type, for readers that predate logical types.
+ * See https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
+ */
+export function originalTypeFromLogicalType(logicalType: LogicalType): OriginalType | undefined {
+  if (logicalType.STRING) return 'UTF8';
+  if (logicalType.MAP) return 'MAP';
+  if (logicalType.LIST) return 'LIST';
+  if (logicalType.ENUM) return 'ENUM';
+  if (logicalType.DECIMAL) return 'DECIMAL';
+  if (logicalType.DATE) return 'DATE';
+  if (logicalType.JSON) return 'JSON';
+  if (logicalType.BSON) return 'BSON';
+  if (logicalType.TIME) {
+    if (logicalType.TIME.unit?.MILLIS) return 'TIME_MILLIS';
+    if (logicalType.TIME.unit?.MICROS) return 'TIME_MICROS';
+  }
+  // Also used for isAdjustedToUTC=false, as LogicalTypes.md asks for older readers
+  if (logicalType.TIMESTAMP) {
+    if (logicalType.TIMESTAMP.unit?.MILLIS) return 'TIMESTAMP_MILLIS';
+    if (logicalType.TIMESTAMP.unit?.MICROS) return 'TIMESTAMP_MICROS';
+  }
+  if (logicalType.INTEGER && [8, 16, 32, 64].includes(logicalType.INTEGER.bitWidth)) {
+    const { bitWidth, isSigned } = logicalType.INTEGER;
+    return `${isSigned ? 'INT' : 'UINT'}_${bitWidth}` as OriginalType;
+  }
+  return undefined;
 }
 
 const PARQUET_LOGICAL_TYPES = new Set<string>([
