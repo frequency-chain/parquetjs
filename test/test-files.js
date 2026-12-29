@@ -188,6 +188,12 @@ describe('test-files', function () {
     }
   });
 
+  it('empty_middle_row_group.parquet loads rows after an empty row group', async function () {
+    // row groups of 2, 0 and 3 rows
+    const data = await readData('empty_middle_row_group.parquet');
+    assert.deepEqual(data, [{ a: 1 }, { a: 2 }, { a: 3 }, { a: 4 }, { a: 5 }]);
+  });
+
   it('byte_array_decimal.parquet loads', async function () {
     const schema = await readSchema('byte_array_decimal.parquet');
     const data = await readData('byte_array_decimal.parquet');
