@@ -16,3 +16,7 @@ export const decodeValues = function (type: string, cursor: Cursor, count: numbe
   readRleBitPackedHybrid(reader, bitWidth, count, output, disableEnvelope)
   return output;
 };
+
+export const encodeValues = function () {
+  throw new Error('PLAIN_DICTIONARY encoding not supported');
+};

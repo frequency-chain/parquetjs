@@ -1,7 +1,11 @@
 // NOTICE: This is the NodeJS implementation.
 // The browser implementation is ./browser/compression.ts
 import zlib from 'zlib';
+import { promisify } from 'util';
 import snappy from 'snappyjs';
+
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 
 type PARQUET_COMPRESSION_METHODS = Record<
   string,
@@ -28,6 +32,10 @@ export const PARQUET_COMPRESSION_METHODS: PARQUET_COMPRESSION_METHODS = {
     deflate: deflate_brotli,
     inflate: inflate_brotli,
   },
+  ZSTD: {
+    deflate: deflate_zstd,
+    inflate: inflate_zstd,
+  },
 };
 
 /**
@@ -46,7 +54,7 @@ function deflate_identity(value: ArrayBuffer | Buffer | Uint8Array) {
 }
 
 function deflate_gzip(value: ArrayBuffer | Buffer | string) {
-  return zlib.gzipSync(value);
+  return gzipAsync(value);
 }
 
 function deflate_snappy(value: ArrayBuffer | Buffer | Uint8Array) {
@@ -56,6 +64,9 @@ function deflate_snappy(value: ArrayBuffer | Buffer | Uint8Array) {
 
 async function deflate_brotli(value: Uint8Array) {
   return zlib.brotliCompressSync(value);
+}
+async function deflate_zstd(value: Uint8Array) {
+  return zlib.zstdCompressSync(value);
 }
 
 /**
@@ -74,7 +85,7 @@ async function inflate_identity(value: ArrayBuffer | Buffer | Uint8Array): Promi
 }
 
 async function inflate_gzip(value: Buffer | ArrayBuffer | string) {
-  return zlib.gunzipSync(value);
+  return gunzipAsync(value);
 }
 
 function inflate_snappy(value: ArrayBuffer | Buffer | Uint8Array) {
@@ -84,6 +95,10 @@ function inflate_snappy(value: ArrayBuffer | Buffer | Uint8Array) {
 
 async function inflate_brotli(value: Uint8Array) {
   return zlib.brotliDecompressSync(value);
+}
+
+async function inflate_zstd(value: Uint8Array) {
+  return zlib.zstdDecompressSync(value);
 }
 
 function buffer_from_result(result: ArrayBuffer | Buffer | Uint8Array): Buffer {

@@ -1,5 +1,7 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Tests CI
+permissions:
+  contents: read
 on:
   push:
     branches: [main]
@@ -15,10 +17,16 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install 💾
         run: npm ci
+
+      - name: Build Node Version
+        run: npm run build
+
+      - name: Build Browser Version
+        run: npm run build:browser
 
       - name: Lint
         run: npm run lint
@@ -26,5 +34,3 @@ jobs:
       - name: Test
         run: npm run test
 
-      - name: Build & Publish Dry Run
-        run: npm publish --dry-run

@@ -1,5 +1,7 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Publish NPM @next
+permissions:
+  contents: write
 on:
   push:
     branches: [main]
@@ -13,7 +15,7 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install 💾
@@ -23,6 +25,9 @@ jobs:
         run: npm version --new-version "v0.0.0-${FULL_SHA:0:6}" --no-git-tag-version
         env:
           FULL_SHA: ${{ github.sha }}
+
+      - name: Build 📦
+        run: npm run prepublishOnly
 
       - name: Publish @next 🚂
         run: npm publish --tag next --access public

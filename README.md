@@ -110,6 +110,27 @@ var schema = new parquet.ParquetSchema({
 });
 ```
 
+### Logical Types
+
+A field can carry a [logical type](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md) next to its primitive type. It is written to the file footer, so readers that know logical types (Spark, pyarrow, DuckDB, parquet-rs) read the column as that type. The logical type can be given as a plain object or with the thrift classes from `gen-nodejs/parquet_types`.
+
+```js
+var schema = new parquet.ParquetSchema({
+  // microseconds since the epoch, read as a UTC timestamp
+  created_at: {
+    type: 'INT64',
+    logicalType: { TIMESTAMP: { isAdjustedToUTC: true, unit: { MICROS: {} } } },
+  },
+  // the unscaled integer: 12345 is 123.45
+  amount: { type: 'INT64', logicalType: { DECIMAL: { precision: 12, scale: 2 } } },
+});
+```
+
+- Values are given as the primitive type stores them: `INT64` + `TIMESTAMP(MICROS)` takes the microseconds, and `INT32`/`INT64` + `DECIMAL` takes the unscaled integer. This differs from `type: 'TIMESTAMP_MICROS'` (takes a `Date`) and `type: 'DECIMAL'` (takes the decimal number). `TIME` is the exception: it takes `{ value, unit, isAdjustedToUTC }`, as `createTimeField` builds it.
+- A `DECIMAL` logical type fills in the field's `precision` and `scale` when the field leaves them out.
+- The converted type comes from the field type only (`type: 'TIMESTAMP_MICROS'`), not from the logical type.
+- `ParquetReader` reads these columns back as their primitive values; it doesn't apply the logical type yet.
+
 ### Helper Functions
 
 ```js
