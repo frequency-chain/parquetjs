@@ -19,7 +19,7 @@ BigInt.prototype.toJSON = function () {
   return String(this);
 };
 
-describe.only('Stats Test for all files', function () {
+describe('Stats Test for all files', function () {
   const listOfFiles = fs
     .readdirSync(path.join(__dirname, 'files'))
     .filter((x) => x.endsWith('.parquet') && !unsupported.includes(x));
