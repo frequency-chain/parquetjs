@@ -1,5 +1,5 @@
 import Int64 from 'node-int64';
-import parquet_thrift from '../gen-nodejs/parquet_types';
+import parquet_thrift, { Statistics } from '../gen-nodejs/parquet_types';
 import * as parquet_shredder from './shred';
 import * as parquet_util from './util';
 import * as parquet_schema from './schema';
@@ -310,7 +310,7 @@ export class ParquetReader {
    * not necessarily equal to the number of rows in each column.
    */
   getRowCount() {
-    return this.metadata!.num_rows;
+    return this.metadata?.num_rows || 0;
   }
 
   /**
@@ -321,11 +321,23 @@ export class ParquetReader {
   }
 
   /**
+   * Returns the statistics for each row group for fields with statistics
+   */
+  getStatistics(): Record<string, Statistics | null>[] {
+    if (!this.metadata?.row_groups) return [];
+    return this.metadata.row_groups.map((row) =>
+      Object.fromEntries(row.columns.map((col) => col.meta_data ? [col.meta_data.path_in_schema, col.meta_data.statistics || null] : null).filter(x => x !== null))
+    )
+  }
+
+  /**
    * Returns the user (key/value) metadata for this file
    */
   getMetadata() {
     const md: Record<string, unknown> = {};
-    for (const kv of this.metadata!.key_value_metadata!) {
+    if (!this.metadata?.key_value_metadata) return md;
+
+    for (const kv of this.metadata.key_value_metadata) {
       md[kv.key] = kv.value;
     }
 
