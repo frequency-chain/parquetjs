@@ -19,6 +19,7 @@
     "@types/node-int64": "0.4.32",
     "@types/thrift": "0.10.17",
     "@zenfs/core": "3.0.0",
+    "@zenfs/streams": "1.0.4",
     "brotli-wasm": "3.0.1",
     "bson": "6.10.4",
     "int53": "1.0.0",
@@ -57,7 +58,6 @@
     "regenerator-runtime": "0.14.1",
     "sinon": "22.1.0",
     "sinon-chai": "4.0.1",
-    "stream-browserify": "3.0.0",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.59.2"
@@ -83,7 +83,7 @@
     "events": "events",
     "fs": "@zenfs/core",
     "path": "path-browserify",
-    "stream": "readable-stream",
+    "stream": "@zenfs/streams",
     "thrift": "./node_modules/thrift/lib/nodejs/lib/thrift/browser.js",
     "util": "util"
   },
