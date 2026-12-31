@@ -82,7 +82,7 @@
     "assert": "assert",
     "events": "events",
     "fs": "@zenfs/core",
-    "path": "path-browserify",
+    "path": "@zenfs/core/path",
     "stream": "@zenfs/streams",
     "thrift": "./node_modules/thrift/lib/nodejs/lib/thrift/browser.js",
     "util": "util"
