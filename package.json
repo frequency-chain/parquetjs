@@ -36,7 +36,7 @@
     "@types/chai": "5.2.3",
     "@types/json-schema": "7.0.15",
     "@types/mocha": "10.0.10",
-    "@types/node": "24.13.3",
+    "@types/node": "26.6.12",
     "@types/sinon": "22.0.0",
     "@types/varint": "6.0.3",
     "assert": "2.1.0",
