@@ -82,6 +82,12 @@ export function getParquetTypeDataObject(
   }
 }
 
+/** The signed number a DECIMAL stores in BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY: big-endian two's complement */
+export function decimalFromBytes(bytes: Uint8Array): bigint {
+  if (bytes.length === 0) return 0n;
+  return BigInt.asIntN(bytes.length * 8, BigInt('0x' + Buffer.from(bytes).toString('hex')));
+}
+
 const PARQUET_LOGICAL_TYPES = new Set<string>([
   'BOOLEAN',
   'INT32',
