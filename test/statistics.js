@@ -93,8 +93,8 @@ describe('statistics', function () {
   });
 
   it('column statistics should match input', async function () {
-    const rowStats = (path) =>
-      row.columns.find((d) => d.meta_data.path_in_schema.join(',') == path).meta_data.statistics;
+    const stats = reader.getStatistics();
+    const rowStats = (path) => stats[0][path];
 
     assert.equal(rowStats('name').min_value, 'apples');
     assert.equal(rowStats('name').max_value, 'oranges');
